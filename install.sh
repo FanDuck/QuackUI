@@ -49,10 +49,10 @@ if [ ! -s /usr/local/etc/xray/config.json ] || ! grep -q '"StatsService"' /usr/l
     "domainStrategy": "IPIfNonMatch",
     "rules": [
       { "inboundTag": ["api"], "outboundTag": "api" },
+      { "domain": ["geosite:cn", "geosite:geolocation-cn", "domain:cn"], "outboundTag": "block" },
+      { "ip": ["geoip:cn"], "outboundTag": "block" },
       { "ip": ["geoip:private"], "outboundTag": "block" },
-      { "protocol": ["bittorrent"], "outboundTag": "block" },
-      { "domain": ["geosite:cn"], "outboundTag": "block" },
-      { "ip": ["geoip:cn"], "outboundTag": "block" }
+      { "protocol": ["bittorrent"], "outboundTag": "block" }
     ]
   }
 }
@@ -62,7 +62,7 @@ XEOF
 fi
 
 echo "==> Setting up QuackUI in ${INSTALL_DIR}..."
-mkdir -p "${INSTALL_DIR}/web"
+mkdir -p "${INSTALL_DIR}/web" "${INSTALL_DIR}/rules"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -f "${SCRIPT_DIR}/app.py" ] && [ "${SCRIPT_DIR}" != "${INSTALL_DIR}" ]; then
   cp "${SCRIPT_DIR}/app.py" "${INSTALL_DIR}/app.py"

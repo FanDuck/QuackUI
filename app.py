@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-QuackUI v2.0.0 - Lightweight, Local-First Xray Management Panel by FanDuck
+QuackUI v3.0.1 - Lightweight, Local-First Dual-Engine (Xray + sing-box) Panel by FanDuck
 Zero third-party Python dependencies. Pure Python 3 stdlib + SQLite3.
 Listens on 127.0.0.1 by default (accessed via SSH tunnel).
 """
@@ -26,13 +26,14 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote_plus
 
-VERSION = "2.3.5"
+VERSION = "3.0.1"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(BASE_DIR, "web")
 CFG_PATH = os.path.join(BASE_DIR, "config.json")
 DB_PATH = os.path.join(BASE_DIR, "quackui.db")
 SB_CFG = os.path.join(BASE_DIR, "singbox.json")
 CERT_DIR = os.path.join(BASE_DIR, "certs")
+RULES_DIR = os.path.join(BASE_DIR, "rules")
 XRAY_CFG = "/usr/local/etc/xray/config.json"
 NFT_CFG = "/etc/nftables.conf"
 NODE_INFO = "/root/node-info.txt"
@@ -75,11 +76,15 @@ def run_cmd(cmd, timeout=10):
 def db_conn():
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
 def init_db():
     with DB_LOCK, db_conn() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA wal_autocheckpoint=1000")
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS daily_traffic (
                 date TEXT NOT NULL,
@@ -101,6 +106,25 @@ def init_db():
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL DEFAULT ''
             );
+            CREATE TABLE IF NOT EXISTS access_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                time_str TEXT NOT NULL,
+                client TEXT NOT NULL DEFAULT '主设备',
+                src_ip TEXT NOT NULL DEFAULT '',
+                node_tag TEXT NOT NULL DEFAULT '',
+                host TEXT NOT NULL,
+                root_domain TEXT NOT NULL,
+                app_name TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '网页',
+                risk TEXT NOT NULL DEFAULT 'safe',
+                is_noise INTEGER NOT NULL DEFAULT 0,
+                action TEXT NOT NULL DEFAULT 'direct',
+                hits INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE INDEX IF NOT EXISTS idx_access_ts ON access_logs(ts DESC);
+            CREATE INDEX IF NOT EXISTS idx_access_risk ON access_logs(risk);
+            CREATE INDEX IF NOT EXISTS idx_access_root ON access_logs(root_domain);
         """)
         # Migrate older v2.0/v2.1 DBs missing engine/hop_range columns
         cols = {r[1] for r in conn.execute("PRAGMA table_info(node_meta)").fetchall()}
@@ -112,6 +136,12 @@ def init_db():
             conn.execute("ALTER TABLE node_meta ADD COLUMN quota_gb REAL NOT NULL DEFAULT 0")
         if "expire_date" not in cols:
             conn.execute("ALTER TABLE node_meta ADD COLUMN expire_date TEXT NOT NULL DEFAULT ''")
+        if "pq_enc" not in cols:
+            conn.execute("ALTER TABLE node_meta ADD COLUMN pq_enc TEXT NOT NULL DEFAULT ''")
+        if "pq_verify" not in cols:
+            conn.execute("ALTER TABLE node_meta ADD COLUMN pq_verify TEXT NOT NULL DEFAULT ''")
+        if "spider_x" not in cols:
+            conn.execute("ALTER TABLE node_meta ADD COLUMN spider_x TEXT NOT NULL DEFAULT ''")
     if os.path.exists(DB_PATH):
         os.chmod(DB_PATH, 0o600)
 
@@ -150,7 +180,21 @@ def read_xray_cfg():
         return json.load(f)
 
 
+def ensure_xray_log_files():
+    log_dir = "/var/log/xray"
+    os.makedirs(log_dir, exist_ok=True)
+    for fn in ("access.log", "error.log"):
+        fp = os.path.join(log_dir, fn)
+        if not os.path.exists(fp):
+            open(fp, "a", encoding="utf-8").close()
+        os.chmod(fp, 0o600)
+    run_cmd(["chown", "-R", "xray:xray", log_dir], timeout=4)
+    os.chmod(log_dir, 0o700)
+
+
 def save_xray_cfg(cfg):
+    if cfg.get("log", {}).get("access") not in (None, "", "none"):
+        ensure_xray_log_files()
     tmp = "/usr/local/etc/xray/.config.tmp.json"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2, ensure_ascii=False)
@@ -207,18 +251,55 @@ def generate_x25519():
     return priv, pub
 
 
+def generate_mldsa65():
+    code, out, err = run_cmd(["xray", "mldsa65"])
+    if code != 0:
+        raise RuntimeError(f"生成 ML-DSA-65 后量子签名失败: {err}")
+    seed = verify = ""
+    for line in out.splitlines():
+        if line.startswith("Seed:"):
+            seed = line.split(":", 1)[1].strip()
+        elif line.startswith("Verify:"):
+            verify = line.split(":", 1)[1].strip()
+    if not seed or not verify:
+        raise RuntimeError("解析 mldsa65 输出失败")
+    return seed, verify
+
+
+def generate_vlessenc(mode="mlkem768"):
+    code, out, err = run_cmd(["xray", "vlessenc"])
+    if code != 0:
+        raise RuntimeError(f"生成 VLESS Encryption 密钥失败: {err}")
+    blocks = []
+    cur_dec = cur_enc = ""
+    for line in out.splitlines():
+        s = line.strip()
+        if s.startswith('"decryption":'):
+            cur_dec = s.split('"')[3]
+        elif s.startswith('"encryption":'):
+            cur_enc = s.split('"')[3]
+            if cur_dec and cur_enc:
+                blocks.append((cur_dec, cur_enc))
+                cur_dec = cur_enc = ""
+    if not blocks:
+        raise RuntimeError("解析 vlessenc 输出失败")
+    if mode == "x25519":
+        return blocks[0]
+    return blocks[-1]
+
+
 def get_meta_map():
     with DB_LOCK, db_conn() as conn:
         rows = conn.execute("SELECT * FROM node_meta").fetchall()
         return {r["tag"]: dict(r) for r in rows}
 
 
-def set_meta(tag, remark=None, public_key=None, enabled=None, disabled_json=None, engine=None, hop_range=None, quota_gb=None, expire_date=None):
+def set_meta(tag, remark=None, public_key=None, enabled=None, disabled_json=None, engine=None, hop_range=None, quota_gb=None, expire_date=None, pq_enc=None, pq_verify=None, spider_x=None):
     with DB_LOCK, db_conn() as conn:
         cur = conn.execute("SELECT * FROM node_meta WHERE tag=?", (tag,)).fetchone()
         if not cur:
             conn.execute(
-                "INSERT INTO node_meta(tag, remark, public_key, enabled, disabled_json, engine, hop_range, quota_gb, expire_date) VALUES(?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO node_meta(tag, remark, public_key, enabled, disabled_json, engine, hop_range, quota_gb, expire_date, pq_enc, pq_verify, spider_x) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     tag,
                     remark if remark is not None else tag,
@@ -229,11 +310,14 @@ def set_meta(tag, remark=None, public_key=None, enabled=None, disabled_json=None
                     hop_range if hop_range is not None else "",
                     float(quota_gb) if quota_gb is not None else 0.0,
                     expire_date if expire_date is not None else "",
+                    pq_enc if pq_enc is not None else "",
+                    pq_verify if pq_verify is not None else "",
+                    spider_x if spider_x is not None else "",
                 ),
             )
         else:
             conn.execute(
-                "UPDATE node_meta SET remark=?, public_key=?, enabled=?, disabled_json=?, engine=?, hop_range=?, quota_gb=?, expire_date=? WHERE tag=?",
+                "UPDATE node_meta SET remark=?, public_key=?, enabled=?, disabled_json=?, engine=?, hop_range=?, quota_gb=?, expire_date=?, pq_enc=?, pq_verify=?, spider_x=? WHERE tag=?",
                 (
                     remark if remark is not None else cur["remark"],
                     public_key if public_key is not None else cur["public_key"],
@@ -243,6 +327,9 @@ def set_meta(tag, remark=None, public_key=None, enabled=None, disabled_json=None
                     hop_range if hop_range is not None else cur["hop_range"],
                     float(quota_gb) if quota_gb is not None else float(cur["quota_gb"] or 0),
                     expire_date if expire_date is not None else (cur["expire_date"] or ""),
+                    pq_enc if pq_enc is not None else (cur["pq_enc"] or ""),
+                    pq_verify if pq_verify is not None else (cur["pq_verify"] or ""),
+                    spider_x if spider_x is not None else (cur["spider_x"] if "spider_x" in cur.keys() else ""),
                     tag,
                 ),
             )
@@ -261,20 +348,41 @@ def get_singbox_version():
 
 def ensure_singbox_service():
     unit = "/etc/systemd/system/quackui-singbox.service"
-    if not os.path.exists(unit):
+    content = (
+        "[Unit]\n"
+        "Description=QuackUI sing-box Engine\n"
+        "After=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart=/usr/local/bin/sing-box run -c {SB_CFG}\n"
+        "NoNewPrivileges=yes\n"
+        "UMask=0077\n"
+        "PrivateTmp=true\n"
+        "PrivateDevices=true\n"
+        "ProtectHome=true\n"
+        "ProtectSystem=strict\n"
+        "ProtectKernelTunables=true\n"
+        "ProtectKernelModules=true\n"
+        "ProtectControlGroups=true\n"
+        "RestrictSUIDSGID=true\n"
+        "LockPersonality=true\n"
+        f"ReadWritePaths={BASE_DIR}\n"
+        "Restart=always\n"
+        "RestartSec=3\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    need_reload = True
+    if os.path.exists(unit):
+        try:
+            with open(unit, "r", encoding="utf-8") as rf:
+                if rf.read() == content:
+                    need_reload = False
+        except Exception:
+            pass
+    if need_reload:
         with open(unit, "w", encoding="utf-8") as f:
-            f.write(
-                "[Unit]\n"
-                "Description=QuackUI sing-box Engine\n"
-                "After=network-online.target\n\n"
-                "[Service]\n"
-                "Type=simple\n"
-                f"ExecStart=/usr/local/bin/sing-box run -c {SB_CFG}\n"
-                "Restart=always\n"
-                "RestartSec=3\n\n"
-                "[Install]\n"
-                "WantedBy=multi-user.target\n"
-            )
+            f.write(content)
         run_cmd(["systemctl", "daemon-reload"], timeout=10)
 
 
@@ -313,11 +421,18 @@ def read_singbox_cfg():
         except Exception:
             pass
     return {
-        "log": {"level": "warn"},
-        "dns": {"servers": [{"tag": "local", "type": "local"}], "strategy": "ipv4_only"},
+        "log": {"level": "error"},
+        "dns": {
+            "servers": [
+                {"tag": "cf-doh", "type": "https", "server": "1.1.1.1", "path": "/dns-query"},
+                {"tag": "gg-doh", "type": "https", "server": "8.8.8.8", "path": "/dns-query"},
+            ],
+            "final": "cf-doh",
+            "strategy": "ipv4_only",
+        },
         "inbounds": [],
         "outbounds": [{"type": "direct", "tag": "direct"}],
-        "route": {"default_domain_resolver": {"server": "local", "strategy": "ipv4_only"}},
+        "route": {"default_domain_resolver": {"server": "cf-doh", "strategy": "ipv4_only"}},
     }
 
 
@@ -408,19 +523,47 @@ def sync_nftables():
         hop = meta_map.get(tag, {}).get("hop_range", "") if t == "hysteria2" else ""
         add_port(ib.get("listen", "::"), int(ib.get("listen_port", 443)), pkind, hop)
 
+    shield = get_cn_shield_cfg()
+    cn_v4_dns = [ip for ip in CN_DOH_IPS if ":" not in ip]
+    cn_v6_dns = [ip for ip in CN_DOH_IPS if ":" in ip]
+
     lines = [
         "#!/usr/sbin/nft -f",
-        "flush ruleset",
+        "# Managed by QuackUI - Preserves Fail2ban f2b-table",
+        "table inet filter",
+        "delete table inet filter",
+        "table inet hy2_hop",
+        "delete table inet hy2_hop",
+        "",
         "table inet filter {",
+        "    set v6_scan_meter {",
+        "        type ipv6_addr",
+        "        size 65535",
+        "        flags dynamic,timeout",
+        "        timeout 1m",
+        "    }",
         "    chain input {",
         "        type filter hook input priority 0; policy drop;",
-        "        ct state established,related accept",
         "        ct state invalid drop",
+        "        tcp flags & (fin|syn|rst|psh|ack|urg) == 0x0 drop",
+        "        tcp flags & (fin|syn) == (fin|syn) drop",
+        "        tcp flags & (syn|rst) == (syn|rst) drop",
+        "        tcp flags & (fin|psh|urg) == (fin|psh|urg) drop",
+        "        tcp flags & (syn|rst) == syn tcp option maxseg size 1361-65535 tcp option maxseg size set 1360",
+        "        ct state established,related accept",
         "        iif lo accept",
-        "        ip protocol icmp accept",
-        "        ip6 nexthdr icmpv6 accept",
-        "        tcp dport 22 accept",
+        "        ip protocol icmp icmp type { destination-unreachable, time-exceeded, parameter-problem } accept",
+        "        ip protocol icmp icmp type echo-request limit rate 5/second burst 10 packets accept",
+        "        ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept",
+        "        ip6 nexthdr icmpv6 icmpv6 type echo-request limit rate 5/second burst 10 packets accept",
+        "        tcp dport 22 ct state new limit rate 25/minute burst 40 packets accept",
     ]
+    v6_guarded_ports = sorted(tcp_v6 | tcp_any)
+    if v6_guarded_ports:
+        p_expr = ", ".join(str(p) for p in v6_guarded_ports)
+        lines.append(
+            f"        ip6 nexthdr tcp tcp dport {{ {p_expr} }} ct state new update @v6_scan_meter {{ ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 120/second burst 240 packets }} drop"
+        )
     if tcp_any:
         lines.append(f"        tcp dport {{ {', '.join(str(p) for p in sorted(tcp_any))} }} accept")
     if tcp_v4:
@@ -440,7 +583,21 @@ def sync_nftables():
     lines += [
         "    }",
         "    chain forward { type filter hook forward priority 0; policy drop; }",
-        "    chain output  { type filter hook output priority 0; policy accept; }",
+        "    chain output {",
+        "        type filter hook output priority 0; policy accept;",
+        "        oif lo accept",
+        "        tcp flags & (syn|rst) == syn tcp option maxseg size 1361-65535 tcp option maxseg size set 1360",
+        "        tcp dport { 25, 465, 587 } reject",
+        "        tcp dport { 135, 137, 138, 139, 445 } drop",
+        "        udp dport { 135, 137, 138, 139, 445 } drop",
+    ]
+    if shield.get("block_cn_doh", True):
+        if cn_v4_dns:
+            lines.append(f"        ip daddr {{ {', '.join(cn_v4_dns)} }} drop")
+        if cn_v6_dns:
+            lines.append(f"        ip6 daddr {{ {', '.join(cn_v6_dns)} }} drop")
+    lines += [
+        "    }",
         "}",
     ]
 
@@ -667,6 +824,9 @@ def format_node_view(ib, meta, traffic_by_tag):
 
     remark = meta.get("remark") or tag
     pub = meta.get("public_key", "")
+    pq_enc = meta.get("pq_enc") or ""
+    pq_verify = meta.get("pq_verify") or ""
+    spider_x = meta.get("spider_x") or ""
     enabled = bool(meta.get("enabled", 1))
     is_v6 = ":" in listen and listen != "::"
 
@@ -680,21 +840,27 @@ def format_node_view(ib, meta, traffic_by_tag):
     clash_yaml = ""
 
     if proto == "vless":
-        params = ["encryption=none"]
+        enc_val = pq_enc if pq_enc else "none"
+        params = [f"encryption={quote(enc_val)}"]
         if flow and net == "raw" and sec == "reality":
             params.append(f"flow={quote(flow)}")
         params.append(f"security={sec}")
         if sec == "reality":
-            params += [f"sni={quote(sni)}", "fp=chrome", f"pbk={quote(pub)}", f"sid={quote(sid)}"]
+            params += [f"sni={quote(sni, safe='')}", "fp=chrome", f"pbk={quote(pub, safe='')}", f"sid={quote(sid, safe='')}"]
+            if spider_x:
+                params.append(f"spx={quote(spider_x, safe='')}")
+            if pq_verify:
+                params.append(f"pqv={quote(pq_verify, safe='')}")
         elif sec == "tls":
-            params += [f"sni={quote(sni or 'YOUR_DOMAIN')}", "fp=chrome"]
+            params += [f"sni={quote(sni or 'YOUR_DOMAIN', safe='')}", "fp=chrome"]
         params.append(f"type={'tcp' if net == 'raw' else net}")
         if net in ("ws", "xhttp"):
-            params.append(f"path={quote(path or '/')}")
+            params.append(f"path={quote(path or '/', safe='')}")
             if net == "xhttp":
-                params.append("mode=auto")
+                xmode = ss.get("xhttpSettings", {}).get("mode", "auto")
+                params.append(f"mode={quote(xmode, safe='')}")
             if sni:
-                params.append(f"host={quote(sni)}")
+                params.append(f"host={quote(sni, safe='')}")
         elif net == "grpc":
             params.append(f"serviceName={quote(path)}")
         uri = f"vless://{uuid}@{host_uri}:{port}?{'&'.join(params)}#{quote(remark)}"
@@ -835,6 +1001,8 @@ def format_node_view(ib, meta, traffic_by_tag):
         "pub": pub,
         "sid": sid,
         "path": path,
+        "pq_enc": bool(pq_enc),
+        "pq_mldsa": bool(pq_verify),
         "hop_range": "",
         "quota_gb": float(meta.get("quota_gb") or 0),
         "expire_date": meta.get("expire_date") or "",
@@ -880,7 +1048,10 @@ def format_singbox_node_view(ib, meta, traffic_by_tag):
         ])
     elif proto == "hysteria2":
         mport_q = f"&mport={quote(hop_range)}" if hop_range else ""
-        uri = f"hysteria2://{quote(pw)}@{host_uri}:{port}?sni={quote(sni)}{mport_q}&insecure=1#{quote(remark)}"
+        obfs = ib.get("obfs", {})
+        obfs_pw = obfs.get("password", "") if obfs.get("type") == "salamander" else ""
+        obfs_q = f"&obfs=salamander&obfs-password={quote(obfs_pw)}" if obfs_pw else ""
+        uri = f"hysteria2://{quote(pw)}@{host_uri}:{port}?sni={quote(sni)}{mport_q}{obfs_q}&insecure=1#{quote(remark)}"
         lines = [
             f"- name: {remark}",
             "  type: hysteria2",
@@ -890,9 +1061,31 @@ def format_singbox_node_view(ib, meta, traffic_by_tag):
             f"  sni: {sni}",
             "  skip-cert-verify: true",
         ]
+        if obfs_pw:
+            lines += ["  obfs: salamander", f"  obfs-password: {obfs_pw}"]
         if hop_range:
             lines.append(f"  ports: {hop_range}")
         clash_yaml = "\n".join(lines)
+    elif proto == "shadowtls":
+        sni = ib.get("handshake", {}).get("server", "www.bing.com")
+        ss_method = meta.get("pq_enc") or "2022-blake3-aes-128-gcm"
+        ss_pw = meta.get("pq_verify") or ""
+        userinfo = base64.urlsafe_b64encode(f"{ss_method}:{ss_pw}".encode("utf-8")).decode("ascii").rstrip("=")
+        plugin_opts = f"shadow-tls;host={sni};password={pw};version=3"
+        uri = f"ss://{userinfo}@{host_uri}:{port}?plugin={quote(plugin_opts)}#{quote(remark)}"
+        clash_yaml = "\n".join([
+            f"- name: {remark}",
+            "  type: ss",
+            f"  server: {addr}",
+            f"  port: {port}",
+            f"  cipher: {ss_method}",
+            f"  password: {ss_pw}",
+            "  plugin: shadow-tls",
+            "  plugin-opts:",
+            f"    host: {sni}",
+            f"    password: {pw}",
+            "    version: 3",
+        ])
     elif proto == "tuic":
         uri = f"tuic://{uuid}:{quote(pw)}@{host_uri}:{port}?sni={quote(sni)}&congestion_control=bbr&alpn=h3&allow_insecure=1#{quote(remark)}"
         clash_yaml = "\n".join([
@@ -968,6 +1161,8 @@ def list_all_nodes(cfg, traffic_by_tag):
     sb_cfg = read_singbox_cfg()
     for ib in sb_cfg.get("inbounds", []):
         tag = ib.get("tag", "")
+        if tag.startswith("ss-inner-"):
+            continue
         seen.add(tag)
         meta = dict(meta_map.get(tag, {"remark": tag, "enabled": 1, "engine": "sing-box", "hop_range": ""}))
         meta["enabled"] = 1
@@ -1004,6 +1199,396 @@ AI_STREAM_DOMAINS = [
     "domain:tiktokv.com",
     "domain:byteoversea.com",
 ]
+
+# Top-Priority Mainland China & Anti-Telemetry Shield Definitions
+CN_TLDS = ("cn", "xn--fiqs8s", "xn--fiqz9s", "xn--55qx5d", "xn--io0a7i")
+
+CN_CORE_DOMAINS = (
+    "baidu.com", "qq.com", "weixin.qq.com", "wechat.com", "taobao.com", "tmall.com",
+    "alicdn.com", "aliyun.com", "aliyuncs.com", "alipay.com", "jd.com", "163.com",
+    "126.com", "126.net", "weibo.com", "bilibili.com", "hdslb.com", "zhihu.com",
+    "douyin.com", "iesdouyin.com", "kuaishou.com", "meituan.com", "dianping.com",
+    "pinduoduo.com", "xiaohongshu.com", "xhscdn.com", "csdn.net", "gitee.com",
+    "oschina.net", "ctrip.com", "iqiyi.com", "youku.com", "sohu.com", "sogou.com",
+    "360.cn", "huawei.com", "vmall.com", "xiaomi.com", "mi.com", "miui.com",
+    "oppo.com", "vivo.com", "bytedance.com", "tencent.com", "cn.bing.com",
+)
+
+# Global non-CN connectivity checks & overseas CDNs mistakenly bundled inside geosite:cn (@cn)
+# Prevents Android v2rayNG generate_204 (www.gstatic.com / connectivitycheck.gstatic.com) & Play/YouTube static assets from false-positive blocking
+GLOBAL_NON_CN_BYPASS_DOMAINS = (
+    "gstatic.com", "googleapis.com", "googleusercontent.com", "ggpht.com", "ytimg.com",
+    "gvt1.com", "gvt2.com", "pki.goog", "1e100.net", "google.com",
+    "captive.apple.com", "mzstatic.com", "cdn-apple.com", "icloud-content.com",
+    "msftconnecttest.com", "msftncsi.com", "windowsupdate.com", "digicert.com", "lencr.org",
+    "cp.cloudflare.com", "cloudflare.com", "firefox.com", "steamstatic.com", "akamaihd.net",
+)
+
+CN_TELEMETRY_DOMAINS = (
+    # Alibaba / Umeng telemetry & tracking
+    "umeng.com", "umengcloud.com", "umsns.com", "mmstat.com", "tanx.com", "ynuf.aliapp.org",
+    # Tencent Bugly / Beacon / TPNS crash & telemetry reporting
+    "bugly.qq.com", "trace.qq.com", "beacon.qq.com", "otheve.beacon.qq.com",
+    "tpns.tencent.com", "rqd.qq.com", "pingma.qq.com",
+    # Device fingerprint & analytics SDKs
+    "sensorsdata.cn", "shuzilm.cn", "talkingdata.com", "cpatrk.net", "growingio.com",
+    "tingyun.com", "bonree.com", "analysys.cn", "fraudmetrix.cn", "tongdun.net",
+    # Push & mobile SDK trackers
+    "jpush.cn", "jiguang.cn", "getui.com", "getui.net", "igexin.com", "mob.com", "sharesdk.cn",
+    # ByteDance / Xiaomi / Huawei / Baidu / 360 telemetry endpoints
+    "snssdk.com", "pstatp.com", "zijieapi.com", "mssdk.volces.com",
+    "mistat.xiaomi.com", "data.mistat.xiaomi.com",
+    "metrics.data.hicloud.com", "logservice.hicloud.com", "hicloud.com",
+    "dbankcloud.cn", "dbankcloud.com",
+    "hm.baidu.com", "pos.baidu.com", "cpro.baidu.com", "bdstatic.com", "baidustatic.com",
+    "360safe.com", "qhupdate.com", "qhimg.com",
+)
+
+CN_DOH_DOMAINS = (
+    "dns.alidns.com", "alidns.com", "doh.pub", "dot.pub", "sm2.doh.pub", "dns.pub",
+    "dnspod.cn", "doh.360.cn", "dot.360.cn", "114dns.com", "dns.weixin.qq.com",
+    "httpdns.alicdn.com", "httpdns.baidu.com", "httpdns.meituan.com",
+    "httpdns.bilivideo.com", "httpdns.volcengineapi.com",
+)
+
+CN_DOH_IPS = (
+    "223.5.5.5", "223.6.6.6", "2400:3200::1", "2400:3200:baba::1",
+    "119.29.29.29", "119.28.28.28", "1.12.12.12", "120.53.53.53",
+    "114.114.114.114", "114.114.115.115", "180.76.76.76",
+    "101.226.4.6", "218.30.118.6", "123.125.81.6", "140.207.198.6",
+    "180.184.1.1", "180.184.2.2",
+)
+
+# === Parental Guardian & Traffic Content Audit Engine ===
+CN_TZ = datetime.timezone(datetime.timedelta(hours=8))
+XRAY_ACCESS_LOG = "/var/log/xray/access.log"
+XRAY_ERROR_LOG = "/var/log/xray/error.log"
+SB_ACCESS_LOG = os.path.join(BASE_DIR, "singbox-access.log")
+AUDIT_LOCK = threading.Lock()
+AUDIT_CURSORS = {}   # filepath -> (inode, offset)
+RECENT_SNIFFS = []   # list of [epoch_sec, domain]
+
+ADULT_GAMBLING_DOMAINS = (
+    "pornhub.com", "phncdn.com", "xvideos.com", "xnxx.com", "xhamster.com",
+    "onlyfans.com", "fansly.com", "chaturbate.com", "stripchat.com", "spankbang.com",
+    "redtube.com", "youporn.com", "tube8.com", "eporner.com", "beeg.com",
+    "missav.com", "missav.ws", "missav.ai", "jable.tv", "javdb.com", "javbus.com",
+    "javlibrary.com", "91porn.com", "t66y.com", "nhentai.net", "e-hentai.org",
+    "exhentai.org", "ehgt.org", "hanime1.me", "hanime.tv", "rule34.xxx",
+    "gelbooru.com", "danbooru.donmai.us", "dlsite.com", "fanza.co.jp", "dmm.co.jp",
+    "bet365.com", "stake.com", "1xbet.com", "bwin.com", "pokerstars.com",
+)
+
+SITE_CATALOG = (
+    # High-Risk Adult / NSFW / Gambling (risk='high')
+    ("pornhub.com", "Pornhub (成人视频)", "不良/成人", "high"),
+    ("phncdn.com", "Pornhub 媒体资源", "不良/成人", "high"),
+    ("xvideos.com", "XVideos (成人视频)", "不良/成人", "high"),
+    ("xnxx.com", "XNXX (成人视频)", "不良/成人", "high"),
+    ("xhamster.com", "xHamster (成人视频)", "不良/成人", "high"),
+    ("onlyfans.com", "OnlyFans (成人订阅)", "不良/成人", "high"),
+    ("fansly.com", "Fansly (成人订阅)", "不良/成人", "high"),
+    ("chaturbate.com", "Chaturbate (成人直播)", "不良/成人", "high"),
+    ("stripchat.com", "Stripchat (成人直播)", "不良/成人", "high"),
+    ("spankbang.com", "SpankBang (成人视频)", "不良/成人", "high"),
+    ("redtube.com", "RedTube (成人视频)", "不良/成人", "high"),
+    ("youporn.com", "YouPorn (成人视频)", "不良/成人", "high"),
+    ("missav.com", "MissAV (成人视频)", "不良/成人", "high"),
+    ("missav.ws", "MissAV (成人视频)", "不良/成人", "high"),
+    ("missav.ai", "MissAV (成人视频)", "不良/成人", "high"),
+    ("jable.tv", "Jable (成人视频)", "不良/成人", "high"),
+    ("javdb.com", "JavDB (成人社区)", "不良/成人", "high"),
+    ("javbus.com", "JavBus (成人社区)", "不良/成人", "high"),
+    ("91porn.com", "91Porn (成人视频)", "不良/成人", "high"),
+    ("t66y.com", "草榴社区 (成人论坛)", "不良/成人", "high"),
+    ("nhentai.net", "nHentai (成人漫画)", "不良/成人", "high"),
+    ("e-hentai.org", "E-Hentai (成人漫画)", "不良/成人", "high"),
+    ("exhentai.org", "ExHentai (成人漫画)", "不良/成人", "high"),
+    ("hanime1.me", "Hanime1 (成人动漫)", "不良/成人", "high"),
+    ("hanime.tv", "Hanime (成人动漫)", "不良/成人", "high"),
+    ("rule34.xxx", "Rule34 (成人插画)", "不良/成人", "high"),
+    ("dlsite.com", "DLsite (同人作品)", "不良/成人", "high"),
+    ("bet365.com", "Bet365 (网络博彩)", "不良/博彩", "high"),
+    ("stake.com", "Stake (加密博彩)", "不良/博彩", "high"),
+    ("1xbet.com", "1xBet (网络博彩)", "不良/博彩", "high"),
+
+    # Teen Attention / Unrated Social & Chat Communities (risk='warn')
+    ("x.com", "X / Twitter (含未分级内容)", "社交/社区", "warn"),
+    ("twitter.com", "X / Twitter (含未分级内容)", "社交/社区", "warn"),
+    ("t.me", "Telegram 电报", "社交/通讯", "warn"),
+    ("telegram.org", "Telegram 电报", "社交/通讯", "warn"),
+    ("telegram.me", "Telegram 电报", "社交/通讯", "warn"),
+    ("tdesktop.com", "Telegram 客户端", "社交/通讯", "warn"),
+    ("discord.com", "Discord 语音社区", "社交/社区", "warn"),
+    ("discord.gg", "Discord 邀请链接", "社交/社区", "warn"),
+    ("reddit.com", "Reddit 论坛 (含NSFW版块)", "社交/社区", "warn"),
+    ("redd.it", "Reddit 短链", "社交/社区", "warn"),
+    ("tiktok.com", "TikTok 海外短视频", "短视频", "warn"),
+    ("tiktokv.com", "TikTok 海外短视频", "短视频", "warn"),
+    ("instagram.com", "Instagram 社交", "社交/社区", "warn"),
+    ("threads.net", "Threads 社交", "社交/社区", "warn"),
+    ("facebook.com", "Facebook", "社交/社区", "warn"),
+    ("twitch.tv", "Twitch 直播", "视频/直播", "warn"),
+    ("pixiv.net", "Pixiv 插画社区", "社交/社区", "warn"),
+    ("tumblr.com", "Tumblr 社区", "社交/社区", "warn"),
+    ("snapchat.com", "Snapchat", "社交/通讯", "warn"),
+    ("whatsapp.com", "WhatsApp", "社交/通讯", "warn"),
+
+    # Video & Music Streaming
+    ("youtube.com", "YouTube 视频", "视频影音", "safe"),
+    ("youtu.be", "YouTube 视频", "视频影音", "safe"),
+    ("netflix.com", "Netflix 奈飞", "视频影音", "safe"),
+    ("disneyplus.com", "Disney+ 迪士尼", "视频影音", "safe"),
+    ("spotify.com", "Spotify 音乐", "视频影音", "safe"),
+    ("nicovideo.jp", "Niconico 动画", "视频影音", "safe"),
+    ("vimeo.com", "Vimeo 视频", "视频影音", "safe"),
+
+    # Games
+    ("roblox.com", "Roblox 罗布乐思", "游戏娱乐", "safe"),
+    ("rbxcdn.com", "Roblox 游戏资源", "游戏娱乐", "safe"),
+    ("steampowered.com", "Steam 游戏商店", "游戏娱乐", "safe"),
+    ("steamcommunity.com", "Steam 玩家社区", "游戏娱乐", "safe"),
+    ("epicgames.com", "Epic Games", "游戏娱乐", "safe"),
+    ("minecraft.net", "Minecraft 我的世界", "游戏娱乐", "safe"),
+    ("xbox.com", "Xbox 游戏服务", "游戏娱乐", "safe"),
+    ("playstation.com", "PlayStation", "游戏娱乐", "safe"),
+    ("nintendo.com", "Nintendo 任天堂", "游戏娱乐", "safe"),
+    ("riotgames.com", "拳头游戏 (LOL/Valorant)", "游戏娱乐", "safe"),
+    ("hoyoverse.com", "HoYoverse 米哈游海外", "游戏娱乐", "safe"),
+
+    # Study, AI & Dev Tools
+    ("chatgpt.com", "ChatGPT", "学习/AI", "safe"),
+    ("openai.com", "OpenAI", "学习/AI", "safe"),
+    ("claude.ai", "Claude AI", "学习/AI", "safe"),
+    ("anthropic.com", "Anthropic", "学习/AI", "safe"),
+    ("gemini.google.com", "Google Gemini", "学习/AI", "safe"),
+    ("perplexity.ai", "Perplexity AI 搜索", "学习/AI", "safe"),
+    ("wikipedia.org", "维基百科 Wikipedia", "学习/百科", "safe"),
+    ("khanacademy.org", "可汗学院 Khan Academy", "学习/教育", "safe"),
+    ("duolingo.com", "多邻国 Duolingo", "学习/教育", "safe"),
+    ("coursera.org", "Coursera 网课", "学习/教育", "safe"),
+    ("github.com", "GitHub 代码托管", "开发/工具", "safe"),
+    ("stackoverflow.com", "StackOverflow", "开发/工具", "safe"),
+    ("notion.so", "Notion 笔记", "学习/工具", "safe"),
+
+    # Search & General Portals
+    ("google.com", "Google 搜索", "搜索/门户", "safe"),
+    ("bing.com", "Bing 必应搜索", "搜索/门户", "safe"),
+    ("duckduckgo.com", "DuckDuckGo 隐私搜索", "搜索/门户", "safe"),
+    ("yahoo.com", "Yahoo 雅虎", "搜索/门户", "safe"),
+    ("amazon.com", "Amazon 亚马逊", "购物/门户", "safe"),
+    ("bbc.com", "BBC 新闻", "新闻资讯", "safe"),
+    ("nytimes.com", "纽约时报", "新闻资讯", "safe"),
+)
+
+NOISE_DOMAIN_SUFFIXES = (
+    "gstatic.com", "googleapis.com", "googlevideo.com", "ytimg.com", "ggpht.com",
+    "1e100.net", "doubleclick.net", "googlesyndication.com", "googleanalytics.com",
+    "googletagmanager.com", "google-analytics.com", "gvt1.com", "gvt2.com",
+    "apple-dns.net", "icloud-content.com", "mzstatic.com", "itunes.apple.com",
+    "configuration.apple.com", "xp.apple.com", "ess.apple.com", "push.apple.com",
+    "msftconnecttest.com", "msftncsi.com", "windowsupdate.com", "live.net",
+    "office.net", "digicert.com", "letsencrypt.org", "sectigo.com", "pki.goog",
+    "cloudflare-dns.com", "one.one.one.one", "dns.google", "quad9.net",
+    "akamaized.net", "akamaihd.net", "fastly.net", "cloudfront.net", "edgesuite.net",
+    "fbcdn.net", "twimg.com", "cdninstagram.com", "tiktokcdn.com", "byteoversea.com",
+    "oaistatic.com", "oaiusercontent.com", "discordapp.net", "steamstatic.com",
+)
+
+
+def get_monitor_cfg():
+    default = {
+        "enabled": True,
+        "block_adult": False,
+        "retention_days": 14,
+    }
+    with DB_LOCK, db_conn() as conn:
+        row = conn.execute("SELECT v FROM kv_settings WHERE k='parental_monitor'").fetchone()
+    if row and row["v"]:
+        try:
+            default.update(json.loads(row["v"]))
+        except Exception:
+            pass
+    return default
+
+
+def set_monitor_cfg(mon):
+    with DB_LOCK, db_conn() as conn:
+        conn.execute(
+            "INSERT INTO kv_settings(k, v) VALUES('parental_monitor', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (json.dumps(mon, ensure_ascii=False),),
+        )
+
+
+def _extract_root_domain(host):
+    parts = host.split(".")
+    if len(parts) <= 2:
+        return host
+    multi_tlds = ("co.uk", "org.uk", "com.hk", "com.tw", "co.jp", "ne.jp", "or.jp", "com.au", "com.sg", "gov.cn", "edu.cn", "com.cn")
+    tail2 = ".".join(parts[-2:])
+    if tail2 in multi_tlds and len(parts) >= 3:
+        return ".".join(parts[-3:])
+    return tail2
+
+
+def classify_visited_host(raw_host):
+    h = (raw_host or "").strip().lower().strip("[]").rstrip(".")
+    if not h:
+        return "", "", "未知", "其他", "safe", 1
+    try:
+        ipaddress.ip_address(h)
+        return h, h, f"IP 直连 ({h})", "IP直连", "safe", 1
+    except Exception:
+        pass
+
+    root = _extract_root_domain(h)
+    is_noise = 1 if (
+        h.startswith("ocsp.") or h.startswith("crl.")
+        or any(h == ns or h.endswith("." + ns) for ns in NOISE_DOMAIN_SUFFIXES)
+    ) else 0
+
+    for dom, app_name, cat, risk in SITE_CATALOG:
+        if h == dom or h.endswith("." + dom):
+            return h, root, app_name, cat, risk, is_noise
+
+    matched_cn, _ = is_cn_or_telemetry_domain(h)
+    if matched_cn:
+        return h, root, f"大陆/遥测 ({root})", "国内/上报", "safe", is_noise
+
+    tld = h.rsplit(".", 1)[-1]
+    if tld in ("xxx", "porn", "adult", "sex") or re.search(
+        r"(^|[.-])(porn|xvideos|xnxx|hentai|jav|nsfw|sex|erotic|adult|camgirl|onlyfans|missav|casino|betting)([.-]|$)",
+        h,
+    ):
+        return h, root, f"疑似不良站点 ({root})", "不良/高危", "high", 0
+
+    if is_noise:
+        return h, root, f"静态资源 ({root})", "底层资源", "safe", 1
+    return h, root, root, "常规网页", "safe", 0
+
+
+def parse_custom_blocked(raw_text):
+    domains, ips = [], []
+    for line in (raw_text or "").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for tok in re.split(r"[\s,;]+", line):
+            item = tok.strip().lower()
+            if not item:
+                continue
+            clean = item.removeprefix("domain:").removeprefix("full:")
+            try:
+                net = ipaddress.ip_network(clean, strict=False)
+                ips.append(str(net))
+                continue
+            except Exception:
+                pass
+            if "." in clean and re.match(r"^[a-z0-9.*-]+$", clean):
+                domains.append(clean.lstrip("*."))
+    return list(dict.fromkeys(domains)), list(dict.fromkeys(ips))
+
+
+def get_cn_shield_cfg():
+    default = {
+        "block_cn": True,
+        "block_cn_ip": True,
+        "block_telemetry": True,
+        "block_cn_doh": True,
+        "guard_disguise": True,
+        "force_sniff": True,
+        "block_bt": True,
+        "block_private": True,
+        "block_quic": True,
+        "outbound_strategy": "UseIPv4",
+        "custom_blocked": "",
+    }
+    with DB_LOCK, db_conn() as conn:
+        row = conn.execute("SELECT v FROM kv_settings WHERE k='cn_shield'").fetchone()
+    if row and row["v"]:
+        try:
+            default.update(json.loads(row["v"]))
+        except Exception:
+            pass
+    return default
+
+
+def set_cn_shield_cfg(shield):
+    with DB_LOCK, db_conn() as conn:
+        conn.execute(
+            "INSERT INTO kv_settings(k, v) VALUES('cn_shield', ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (json.dumps(shield, ensure_ascii=False),),
+        )
+
+
+def is_cn_or_telemetry_domain(host, custom_domains=()):
+    h = (host or "").strip().lower()
+    h = re.sub(r"^https?://", "", h).split("/", 1)[0].split(":", 1)[0].strip(".")
+    if not h:
+        return False, ""
+    for tld in CN_TLDS:
+        if h == tld or h.endswith("." + tld):
+            return True, f".{tld} 大陆顶级域"
+    if "httpdns." in h:
+        return True, "国内 HTTPDNS 防绕过名单"
+    for d in CN_TELEMETRY_DOMAINS:
+        if h == d or h.endswith("." + d):
+            return True, f"国内遥测/上报域名 ({d})"
+    for d in CN_DOH_DOMAINS:
+        if h == d or h.endswith("." + d):
+            return True, f"国内加密 DNS ({d})"
+    for d in CN_CORE_DOMAINS:
+        if h == d or h.endswith("." + d):
+            return True, f"中国大陆站点域名 ({d})"
+    for d in custom_domains:
+        if h == d or h.endswith("." + d):
+            return True, f"自定义黑名单域名 ({d})"
+    return False, ""
+
+
+def validate_disguise_domain(domain, shield=None):
+    """Enforce that CN domain blocking takes strict priority over disguise/masquerade targets."""
+    sh = shield or get_cn_shield_cfg()
+    if not (sh.get("guard_disguise", True) or sh.get("block_cn", True) or sh.get("block_telemetry", True)):
+        return
+    cust_doms, _ = parse_custom_blocked(sh.get("custom_blocked", ""))
+    matched, reason = is_cn_or_telemetry_domain(domain, cust_doms)
+    if matched:
+        raise RuntimeError(
+            f"最高优先级护盾拦截：禁止将 {domain}（{reason}）用作伪装域名，屏蔽大陆域名优先级高于伪装层"
+        )
+
+
+def ensure_singbox_cn_rulesets(force=False):
+    """Download/cache official SagerNet geosite-cn.srs & geoip-cn.srs locally for sing-box 1.12+."""
+    os.makedirs(RULES_DIR, exist_ok=True)
+    sources = {
+        "geosite-cn.srs": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+        "geoip-cn.srs": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+    }
+    ok_map = {}
+    for fname, url in sources.items():
+        dst = os.path.join(RULES_DIR, fname)
+        if os.path.exists(dst) and os.path.getsize(dst) > 1024 and not force:
+            ok_map[fname] = dst
+            continue
+        tmp = dst + ".tmp"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"QuackUI/{VERSION}"})
+            with urllib.request.urlopen(req, timeout=25) as resp, open(tmp, "wb") as f:
+                shutil.copyfileobj(resp, f)
+            if os.path.getsize(tmp) > 1024:
+                shutil.move(tmp, dst)
+                os.chmod(dst, 0o644)
+                ok_map[fname] = dst
+            elif os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            if os.path.exists(dst) and os.path.getsize(dst) > 1024:
+                ok_map[fname] = dst
+    return ok_map
 
 
 def get_socks5_cfg():
@@ -1069,11 +1654,135 @@ def test_socks5_connectivity(host, port, username="", password=""):
     }
 
 
-def _apply_socks5_to_xray_cfg(cfg, s5):
-    """Sync socks5-out outbound and its routing rules into Xray config dict."""
-    outbounds = [ob for ob in cfg.get("outbounds", []) if ob.get("tag") != "socks5-out"]
-    rules = [r for r in cfg.get("routing", {}).get("rules", []) if r.get("outboundTag") != "socks5-out"]
+def _rebuild_xray_routing(cfg, shield, s5):
+    """Rebuild Xray routing & outbounds with CN/Telemetry Shield strictly at Priority #1."""
+    strategy = shield.get("outbound_strategy", "UseIPv4")
+    if strategy not in ("UseIPv4", "UseIPv4v6", "UseIPv6v4", "AsIs"):
+        strategy = "UseIPv4"
 
+    mon = get_monitor_cfg()
+    if mon.get("enabled", True):
+        cfg["log"] = {
+            "loglevel": "info",
+            "access": XRAY_ACCESS_LOG,
+            "error": XRAY_ERROR_LOG,
+            "dnsLog": False,
+        }
+    else:
+        cfg["log"] = {"loglevel": "error", "access": "none", "dnsLog": False}
+
+    # Tune Xray connection lifecycle & buffer size for mobile 5G / Wi-Fi switching & 4K streaming
+    lvl0 = cfg.setdefault("policy", {}).setdefault("levels", {}).setdefault("0", {})
+    lvl0.update({
+        "handshake": 4,
+        "connIdle": 300,
+        "uplinkOnly": 1,
+        "downlinkOnly": 2,
+        "bufferSize": 512,
+        "statsUserUplink": True,
+        "statsUserDownlink": True,
+    })
+
+    # Ensure sniffing, low-latency TCP sockopt & Reality anti-replay window (180s) on proxy inbounds
+    for ib in cfg.get("inbounds", []):
+        if ib.get("tag") == "api" or ib.get("protocol") == "dokodemo-door":
+            continue
+        if shield.get("force_sniff", True):
+            ib["sniffing"] = {
+                "enabled": True,
+                "destOverride": ["http", "tls", "quic"],
+                "routeOnly": True,
+            }
+        ss = ib.setdefault("streamSettings", {})
+        if ib.get("protocol") != "shadowsocks":
+            ib_sock = ss.setdefault("sockopt", {})
+            ib_sock.update({
+                "tcpFastOpen": True,
+                "tcpNoDelay": True,
+                "tcpKeepAliveIdle": 120,
+                "tcpKeepAliveInterval": 30,
+                "tcpMptcp": True,
+            })
+        if ss.get("security") == "reality" and "realitySettings" in ss:
+            if ss["realitySettings"].get("maxTimeDiff") in (None, 0, 60000):
+                ss["realitySettings"]["maxTimeDiff"] = 180000
+
+    outbounds = [ob for ob in cfg.get("outbounds", []) if ob.get("tag") != "socks5-out"]
+    has_block = False
+    for ob in outbounds:
+        if ob.get("tag") == "direct":
+            ob_sock = ob.setdefault("streamSettings", {}).setdefault("sockopt", {})
+            ob_sock.update({
+                "domainStrategy": strategy,
+                "tcpFastOpen": True,
+                "tcpNoDelay": True,
+                "tcpKeepAliveIdle": 120,
+                "tcpKeepAliveInterval": 30,
+            })
+        elif ob.get("tag") == "block":
+            has_block = True
+    if not has_block:
+        outbounds.append({"protocol": "blackhole", "tag": "block"})
+
+    # 100% Pure Encrypted DoH DNS + bootstrap hosts (zero cold-start plaintext UDP 53 leaks)
+    cfg["dns"] = {
+        "hosts": {
+            "cloudflare-dns.com": ["1.1.1.1", "1.0.0.1"],
+            "one.one.one.one": ["1.1.1.1", "1.0.0.1"],
+            "dns.google": ["8.8.8.8", "8.8.4.4"],
+            "dns.quad9.net": ["9.9.9.9", "149.112.112.112"],
+        },
+        "servers": [
+            "https+local://1.1.1.1/dns-query",
+            "https+local://8.8.8.8/dns-query",
+            "https+local://9.9.9.9/dns-query",
+        ],
+        "queryStrategy": "UseIPv4" if strategy == "UseIPv4" else "UseIP",
+        "disableFallbackIfMatch": True,
+    }
+
+    new_rules = [{"inboundTag": ["api"], "outboundTag": "api"}]
+    cust_doms, cust_ips = parse_custom_blocked(shield.get("custom_blocked", ""))
+
+    # === PRIORITY #1: Mainland China Domain, Telemetry, Parental SafeGuard & Encrypted DNS Shield ===
+    if mon.get("block_adult", False):
+        adult_rules = ["geosite:category-porn"] + [f"domain:{d}" for d in ADULT_GAMBLING_DOMAINS] + [
+            r"regexp:(^|[.-])(porn|pornhub|xvideos|xnxx|xhamster|missav|javdb|javbus|onlyfans|chaturbate|stripchat|91porn|nhentai)([.-]|$)"
+        ]
+        new_rules.append({"type": "field", "domain": adult_rules, "outboundTag": "block"})
+    if cust_doms:
+        new_rules.append({"type": "field", "domain": [f"domain:{d}" for d in cust_doms], "outboundTag": "block"})
+    if cust_ips:
+        new_rules.append({"type": "field", "ip": cust_ips, "outboundTag": "block"})
+    if shield.get("block_telemetry", True):
+        tel_list = [f"domain:{d}" for d in CN_TELEMETRY_DOMAINS] + [r"regexp:(^|\.)httpdns\."]
+        new_rules.append({"type": "field", "domain": tel_list, "outboundTag": "block"})
+    if shield.get("block_cn_doh", True):
+        new_rules.append({"type": "field", "domain": [f"domain:{d}" for d in CN_DOH_DOMAINS], "outboundTag": "block"})
+        new_rules.append({"type": "field", "ip": list(CN_DOH_IPS), "outboundTag": "block"})
+    if shield.get("block_cn", True):
+        strict_cn = [f"domain:{t}" for t in CN_TLDS] + [f"domain:{d}" for d in CN_CORE_DOMAINS]
+        new_rules.append({"type": "field", "domain": strict_cn, "outboundTag": "block"})
+        s5_all = bool(s5.get("enabled") and s5.get("host") and s5.get("mode", "all") == "all")
+        bypass_tag = "socks5-out" if s5_all else "direct"
+        new_rules.append({
+            "type": "field",
+            "domain": [f"domain:{d}" for d in GLOBAL_NON_CN_BYPASS_DOMAINS],
+            "outboundTag": bypass_tag,
+        })
+        new_rules.append({"type": "field", "domain": ["geosite:cn", "geosite:geolocation-cn"], "outboundTag": "block"})
+    if shield.get("block_cn_ip", True):
+        new_rules.append({"type": "field", "ip": ["geoip:cn"], "outboundTag": "block"})
+
+    # === PRIORITY #2: LAN & BitTorrent Abuse Shield ===
+    if shield.get("block_private", True):
+        new_rules.append({"type": "field", "ip": ["geoip:private"], "outboundTag": "block"})
+    if shield.get("block_bt", True):
+        new_rules.append({"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"})
+    if shield.get("block_quic", True):
+        new_rules.append({"type": "field", "network": "udp", "port": 443, "outboundTag": "block"})
+
+    # === PRIORITY #3: Optional Residential SOCKS5 Outbound ===
     if s5.get("enabled") and s5.get("host"):
         server_obj = {"address": s5["host"], "port": int(s5["port"])}
         if s5.get("username") or s5.get("password"):
@@ -1092,25 +1801,116 @@ def _apply_socks5_to_xray_cfg(cfg, s5):
                 custom_list.append(d if ":" in d else f"domain:{d}")
 
         if mode == "all":
-            rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "socks5-out"})
+            new_rules.append({"type": "field", "network": "tcp,udp", "outboundTag": "socks5-out"})
         elif mode == "ai_stream":
             domains = list(dict.fromkeys(AI_STREAM_DOMAINS + custom_list))
-            rules.append({"type": "field", "domain": domains, "outboundTag": "socks5-out"})
+            new_rules.append({"type": "field", "domain": domains, "outboundTag": "socks5-out"})
         elif mode == "custom":
             if not custom_list:
                 raise RuntimeError("自定义分流模式请至少填写一个域名")
-            rules.append({"type": "field", "domain": custom_list, "outboundTag": "socks5-out"})
+            new_rules.append({"type": "field", "domain": custom_list, "outboundTag": "socks5-out"})
 
     cfg["outbounds"] = outbounds
-    cfg.setdefault("routing", {})["rules"] = rules
+    routing = cfg.setdefault("routing", {})
+    routing["domainStrategy"] = "IPIfNonMatch"
+    routing["rules"] = new_rules
 
 
-def _apply_socks5_to_singbox_cfg(sb_cfg, s5):
-    """Sync residential SOCKS5 outbound and routing rules into sing-box config."""
-    outbounds = [ob for ob in sb_cfg.get("outbounds", []) if ob.get("tag") != "socks5-out"]
+def _rebuild_singbox_routing(sb_cfg, shield, s5):
+    """Rebuild sing-box 1.12+ route & rule_set with CN/Telemetry Shield strictly at Priority #1."""
+    outbounds = [ob for ob in sb_cfg.get("outbounds", []) if ob.get("tag") not in ("socks5-out", "block")]
+    if not any(ob.get("tag") == "direct" for ob in outbounds):
+        outbounds.insert(0, {"type": "direct", "tag": "direct"})
+
+    mon = get_monitor_cfg()
+    if mon.get("enabled", True):
+        sb_cfg["log"] = {"level": "info", "output": SB_ACCESS_LOG, "timestamp": True}
+    else:
+        sb_cfg["log"] = {"level": "error"}
+    strategy = shield.get("outbound_strategy", "UseIPv4")
+    sb_strat = {
+        "UseIPv4": "ipv4_only",
+        "UseIPv4v6": "prefer_ipv4",
+        "UseIPv6v4": "prefer_ipv6",
+    }.get(strategy, "")
+    dns = {
+        "servers": [
+            {"tag": "cf-doh", "type": "https", "server": "1.1.1.1", "path": "/dns-query"},
+            {"tag": "gg-doh", "type": "https", "server": "8.8.8.8", "path": "/dns-query"},
+        ],
+        "final": "cf-doh",
+    }
+    if sb_strat:
+        dns["strategy"] = sb_strat
+    sb_cfg["dns"] = dns
+
     route = sb_cfg.setdefault("route", {})
-    rules = [r for r in route.get("rules", []) if r.get("outbound") != "socks5-out"]
+    resolver = {"server": "cf-doh"}
+    if sb_strat:
+        resolver["strategy"] = sb_strat
+    route["default_domain_resolver"] = resolver
 
+    srs_map = {}
+    if shield.get("block_cn", True) or shield.get("block_cn_ip", True):
+        srs_map = ensure_singbox_cn_rulesets(force=False)
+
+    rule_sets = []
+    if shield.get("block_cn", True) and "geosite-cn.srs" in srs_map:
+        rule_sets.append({
+            "type": "local", "tag": "geosite-cn", "format": "binary", "path": srs_map["geosite-cn.srs"]
+        })
+    if shield.get("block_cn_ip", True) and "geoip-cn.srs" in srs_map:
+        rule_sets.append({
+            "type": "local", "tag": "geoip-cn", "format": "binary", "path": srs_map["geoip-cn.srs"]
+        })
+    if rule_sets:
+        route["rule_set"] = rule_sets
+    else:
+        route.pop("rule_set", None)
+
+    rules = []
+    if shield.get("force_sniff", True):
+        rules.append({"action": "sniff"})
+
+    cust_doms, cust_ips = parse_custom_blocked(shield.get("custom_blocked", ""))
+
+    # === PRIORITY #1: Mainland China Domain, Telemetry, Parental SafeGuard & Encrypted DNS Shield ===
+    if mon.get("block_adult", False):
+        rules.append({"domain_suffix": list(ADULT_GAMBLING_DOMAINS) + [".xxx", ".porn", ".adult", ".sex"], "action": "reject"})
+        rules.append({"domain_keyword": ["pornhub", "xvideos", "xnxx", "missav", "javdb", "javbus", "91porn", "nhentai", "chaturbate", "stripchat"], "action": "reject"})
+    if cust_doms:
+        rules.append({"domain_suffix": cust_doms, "action": "reject"})
+    if cust_ips:
+        rules.append({"ip_cidr": cust_ips, "action": "reject"})
+    if shield.get("block_telemetry", True):
+        rules.append({"domain_suffix": list(CN_TELEMETRY_DOMAINS), "action": "reject"})
+        rules.append({"domain_keyword": ["httpdns."], "action": "reject"})
+    if shield.get("block_cn_doh", True):
+        doh_cidrs = [ip if "/" in ip else (f"{ip}/128" if ":" in ip else f"{ip}/32") for ip in CN_DOH_IPS]
+        rules.append({"domain_suffix": list(CN_DOH_DOMAINS), "action": "reject"})
+        rules.append({"ip_cidr": doh_cidrs, "action": "reject"})
+    if shield.get("block_cn", True):
+        tld_suffixes = [f".{t}" for t in CN_TLDS] + list(CN_CORE_DOMAINS)
+        rules.append({"domain_suffix": tld_suffixes, "action": "reject"})
+        s5_all = bool(s5.get("enabled") and s5.get("host") and s5.get("mode", "all") == "all")
+        rules.append({
+            "domain_suffix": list(GLOBAL_NON_CN_BYPASS_DOMAINS),
+            "outbound": "socks5-out" if s5_all else "direct",
+        })
+        if "geosite-cn.srs" in srs_map:
+            rules.append({"rule_set": ["geosite-cn"], "action": "reject"})
+    if shield.get("block_cn_ip", True) and "geoip-cn.srs" in srs_map:
+        rules.append({"rule_set": ["geoip-cn"], "action": "reject"})
+
+    # === PRIORITY #2: LAN & BitTorrent Abuse Shield ===
+    if shield.get("block_private", True):
+        rules.append({"ip_is_private": True, "action": "reject"})
+    if shield.get("block_bt", True):
+        rules.append({"protocol": "bittorrent", "action": "reject"})
+    if shield.get("block_quic", True):
+        rules.append({"network": ["udp"], "port": [443], "action": "reject"})
+
+    # === PRIORITY #3: Optional Residential SOCKS5 Outbound ===
     if s5.get("enabled") and s5.get("host"):
         ob = {"type": "socks", "tag": "socks5-out", "server": s5["host"], "server_port": int(s5["port"])}
         if s5.get("username") or s5.get("password"):
@@ -1167,14 +1967,14 @@ def save_socks5_routing(payload):
         "password": password,
         "custom_domains": custom_domains,
     }
+    shield = get_cn_shield_cfg()
     cfg = read_xray_cfg()
-    _apply_socks5_to_xray_cfg(cfg, s5)
+    _rebuild_xray_routing(cfg, shield, s5)
     save_xray_cfg(cfg)
 
-    # Also sync to sing-box config so AnyTLS/Hy2/TUIC share the same residential exit
     if os.path.exists(SB_CFG) or read_singbox_cfg().get("inbounds"):
         sb_cfg = read_singbox_cfg()
-        _apply_socks5_to_singbox_cfg(sb_cfg, s5)
+        _rebuild_singbox_routing(sb_cfg, shield, s5)
         save_singbox_cfg(sb_cfg)
 
     set_socks5_cfg(s5)
@@ -1182,42 +1982,520 @@ def save_socks5_routing(payload):
 
 
 def get_routing_state(cfg):
+    shield = get_cn_shield_cfg()
     rules = cfg.get("routing", {}).get("rules", [])
-    block_cn = any("geosite:cn" in (r.get("domain") or []) for r in rules)
-    block_bt = any("bittorrent" in (r.get("protocol") or []) for r in rules)
-    block_private = any("geoip:private" in (r.get("ip") or []) for r in rules)
-    strategy = "UseIPv4"
+    live_cn = any("geosite:cn" in (r.get("domain") or []) for r in rules)
+    live_tel = any("domain:umeng.com" in (r.get("domain") or []) for r in rules)
+    cust_doms, cust_ips = parse_custom_blocked(shield.get("custom_blocked", ""))
+    strategy = shield.get("outbound_strategy", "UseIPv4")
     for ob in cfg.get("outbounds", []):
         if ob.get("tag") == "direct":
-            strategy = ob.get("streamSettings", {}).get("sockopt", {}).get("domainStrategy", "AsIs")
+            strategy = ob.get("streamSettings", {}).get("sockopt", {}).get("domainStrategy", strategy)
             break
-    return {
-        "block_cn": block_cn,
-        "block_bt": block_bt,
-        "block_private": block_private,
+    shield["outbound_strategy"] = strategy
+    shield["live_active"] = bool(live_cn or live_tel)
+    shield["builtin_telemetry_count"] = len(CN_TELEMETRY_DOMAINS) + len(CN_DOH_DOMAINS)
+    shield["custom_count"] = len(cust_doms) + len(cust_ips)
+    return shield
+
+
+def apply_routing_state(payload):
+    cur = get_cn_shield_cfg()
+    strategy = payload.get("outbound_strategy", cur.get("outbound_strategy", "UseIPv4"))
+    if strategy not in ("UseIPv4", "UseIPv4v6", "UseIPv6v4", "AsIs"):
+        raise RuntimeError("不支持的出站策略")
+    shield = {
+        "block_cn": bool(payload.get("block_cn", True)),
+        "block_cn_ip": bool(payload.get("block_cn_ip", payload.get("block_cn", True))),
+        "block_telemetry": bool(payload.get("block_telemetry", True)),
+        "block_cn_doh": bool(payload.get("block_cn_doh", True)),
+        "guard_disguise": bool(payload.get("guard_disguise", True)),
+        "force_sniff": bool(payload.get("force_sniff", True)),
+        "block_bt": bool(payload.get("block_bt", True)),
+        "block_private": bool(payload.get("block_private", True)),
+        "block_quic": bool(payload.get("block_quic", cur.get("block_quic", True))),
         "outbound_strategy": strategy,
+        "custom_blocked": (payload.get("custom_blocked") if "custom_blocked" in payload else cur.get("custom_blocked", "")).strip(),
+    }
+    s5 = get_socks5_cfg()
+    cfg = read_xray_cfg()
+    _rebuild_xray_routing(cfg, shield, s5)
+    save_xray_cfg(cfg)
+
+    if os.path.exists(SB_CFG) or read_singbox_cfg().get("inbounds"):
+        sb_cfg = read_singbox_cfg()
+        _rebuild_singbox_routing(sb_cfg, shield, s5)
+        save_singbox_cfg(sb_cfg)
+
+    set_cn_shield_cfg(shield)
+    sync_nftables()
+    return shield
+
+
+def ensure_shield_synced_on_boot():
+    """Ensure top-priority CN & Anti-Telemetry shield + Parental Monitor config are synced at startup."""
+    try:
+        with DB_LOCK, db_conn() as conn:
+            row_sh = conn.execute("SELECT v FROM kv_settings WHERE k='cn_shield'").fetchone()
+            row_mon = conn.execute("SELECT v FROM kv_settings WHERE k='parental_monitor'").fetchone()
+        need_apply = False
+        if not row_mon:
+            set_monitor_cfg({"enabled": True, "block_adult": False, "retention_days": 14})
+            need_apply = True
+        if not row_sh or need_apply:
+            shield = get_cn_shield_cfg()
+            if os.path.exists(XRAY_CFG):
+                old_cfg = read_xray_cfg()
+                for ob in old_cfg.get("outbounds", []):
+                    if ob.get("tag") == "direct":
+                        shield["outbound_strategy"] = ob.get("streamSettings", {}).get("sockopt", {}).get("domainStrategy", "UseIPv4")
+                        break
+            apply_routing_state(shield)
+    except Exception as e:
+        print(f"[WARN] Boot shield sync skipped: {e}", flush=True)
+
+
+def _split_host_port(addr):
+    s = (addr or "").strip()
+    if s.startswith("[") and "]:" in s:
+        h, _ = s[1:].split("]:", 1)
+        return h
+    if s.count(":") == 1:
+        h, _ = s.rsplit(":", 1)
+        return h
+    return s.strip("[]")
+
+
+def _read_new_lines(filepath, max_rotate_bytes=8_000_000):
+    if not os.path.exists(filepath):
+        return []
+    try:
+        st = os.stat(filepath)
+    except Exception:
+        return []
+    ino, size = st.st_ino, st.st_size
+    prev_ino, prev_off = AUDIT_CURSORS.get(filepath, (None, 0))
+    if prev_ino != ino or size < prev_off:
+        prev_off = max(0, size - 262144)
+    lines = []
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            f.seek(prev_off)
+            chunk = f.read(524288)
+            new_off = f.tell()
+        if chunk:
+            if not chunk.endswith("\n") and new_off < size:
+                last_nl = chunk.rfind("\n")
+                if last_nl != -1:
+                    new_off = prev_off + len(chunk[: last_nl + 1].encode("utf-8", errors="ignore"))
+                    chunk = chunk[: last_nl + 1]
+            lines = chunk.splitlines()
+        AUDIT_CURSORS[filepath] = (ino, new_off)
+        if size > max_rotate_bytes and new_off >= size:
+            with open(filepath, "r+", encoding="utf-8", errors="ignore") as tf:
+                tf.truncate(0)
+            AUDIT_CURSORS[filepath] = (ino, 0)
+    except Exception:
+        pass
+    return lines
+
+
+def _get_server_own_ips():
+    ips = {"127.0.0.1", "::1"}
+    try:
+        ips.add(detect_public_ipv4())
+    except Exception:
+        pass
+    try:
+        _, _, _, v6 = detect_default_v6_iface_and_prefix()
+        ips.add(v6.lower())
+    except Exception:
+        pass
+    try:
+        for ib in read_xray_cfg().get("inbounds", []):
+            l = (ib.get("listen") or "").strip().lower()
+            if l and l not in ("0.0.0.0", "::"):
+                ips.add(l)
+    except Exception:
+        pass
+    return ips
+
+
+XRAY_SNIFF_RE = re.compile(
+    r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})\.\d+\s+\[Info\].*?sniffed domain:\s+([a-zA-Z0-9._-]+)"
+)
+XRAY_ACC_RE = re.compile(
+    r"^(\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2})\.\d+\s+from\s+(?:(?:tcp|udp):)?(\S+)\s+accepted\s+(?:tcp|udp):(\S+)\s+\[([^\]]+?)\s*(?:>>|->)\s*([^\]]+?)\](?:\s+email:\s*(\S+))?"
+)
+SB_ACC_RE = re.compile(
+    r"inbound/[^\[]+\[([^\]]+)\]:.*?(?:connection to|packet connection to)\s+(\S+)"
+)
+
+
+def ingest_access_logs(skip_own_ips=True):
+    """Parse newly appended Xray & sing-box access/sniff logs into SQLite access_logs."""
+    mon = get_monitor_cfg()
+    if not mon.get("enabled", True):
+        return 0
+
+    with AUDIT_LOCK:
+        own_ips = _get_server_own_ips() if skip_own_ips else set()
+
+        for line in _read_new_lines(XRAY_ERROR_LOG):
+            m = XRAY_SNIFF_RE.search(line)
+            if m:
+                try:
+                    ep = int(time.mktime(time.strptime(m.group(1), "%Y/%m/%d %H:%M:%S")))
+                except Exception:
+                    ep = int(time.time())
+                RECENT_SNIFFS.append([ep, m.group(2).strip().lower()])
+        if len(RECENT_SNIFFS) > 400:
+            del RECENT_SNIFFS[:-300]
+
+        records = []
+
+        for line in _read_new_lines(XRAY_ACCESS_LOG):
+            m = XRAY_ACC_RE.search(line)
+            if not m:
+                continue
+            ts_str, src_raw, dst_raw, in_tag, out_tag, email = m.groups()
+            in_tag = in_tag.strip()
+            out_tag = out_tag.strip()
+            if in_tag == "api" or out_tag == "api":
+                continue
+            src_ip = _split_host_port(src_raw).lower()
+            if src_ip in own_ips:
+                continue
+            try:
+                ep = int(time.mktime(time.strptime(ts_str, "%Y/%m/%d %H:%M:%S")))
+            except Exception:
+                ep = int(time.time())
+            dst_host = _split_host_port(dst_raw).lower()
+            if not dst_host or dst_host in ("127.0.0.1", "::1"):
+                continue
+
+            is_ip = False
+            try:
+                ipaddress.ip_address(dst_host)
+                is_ip = True
+            except Exception:
+                pass
+            if is_ip:
+                for idx in range(len(RECENT_SNIFFS) - 1, -1, -1):
+                    s_ts, s_dom = RECENT_SNIFFS[idx]
+                    if abs(ep - s_ts) <= 2:
+                        dst_host = s_dom
+                        RECENT_SNIFFS.pop(idx)
+                        break
+
+            client_name = (email or "").strip() or "主设备"
+            action = "block" if out_tag in ("block", "reject") else out_tag
+            records.append((ep, client_name, src_ip, in_tag, dst_host, action))
+
+        for line in _read_new_lines(SB_ACCESS_LOG):
+            m = SB_ACC_RE.search(line)
+            if not m:
+                continue
+            in_tag, dst_raw = m.groups()
+            if in_tag.startswith("ss-inner-"):
+                continue
+            dst_host = _split_host_port(dst_raw).lower()
+            if not dst_host or dst_host in ("127.0.0.1", "::1"):
+                continue
+            ep = int(time.time())
+            action = "block" if ("reject" in line or "block" in line) else "direct"
+            records.append((ep, "主设备", "-", in_tag, dst_host, action))
+
+        if not records:
+            return 0
+
+        inserted = 0
+        with DB_LOCK, db_conn() as conn:
+            for ep, client_name, src_ip, in_tag, dst_host, action in records:
+                h, root, app_name, cat, risk, is_noise = classify_visited_host(dst_host)
+                if not h:
+                    continue
+                t_disp = datetime.datetime.fromtimestamp(ep, tz=CN_TZ).strftime("%m-%d %H:%M:%S")
+                prev = conn.execute(
+                    "SELECT id, hits FROM access_logs WHERE client=? AND host=? AND action=? AND ts>=? ORDER BY id DESC LIMIT 1",
+                    (client_name, h, action, ep - 60),
+                ).fetchone()
+                if prev:
+                    conn.execute(
+                        "UPDATE access_logs SET hits=?, ts=?, time_str=? WHERE id=?",
+                        (int(prev["hits"]) + 1, ep, t_disp, prev["id"]),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO access_logs
+                           (ts, time_str, client, src_ip, node_tag, host, root_domain, app_name, category, risk, is_noise, action, hits)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1)""",
+                        (ep, t_disp, client_name, src_ip, in_tag, h, root, app_name, cat, risk, is_noise, action),
+                    )
+                    inserted += 1
+
+            keep_days = max(1, int(mon.get("retention_days", 14)))
+            cutoff = int(time.time()) - keep_days * 86400
+            conn.execute("DELETE FROM access_logs WHERE ts < ?", (cutoff,))
+            cnt_row = conn.execute("SELECT COUNT(*) AS c FROM access_logs").fetchone()
+            if cnt_row and cnt_row["c"] > 25000:
+                conn.execute(
+                    "DELETE FROM access_logs WHERE id IN (SELECT id FROM access_logs ORDER BY id ASC LIMIT ?)",
+                    (cnt_row["c"] - 20000,),
+                )
+        return inserted
+
+
+def audit_worker():
+    while True:
+        try:
+            ingest_access_logs(skip_own_ips=True)
+        except Exception:
+            pass
+        time.sleep(3)
+
+
+def query_access_monitor(params):
+    ingest_access_logs(skip_own_ips=True)
+    mon = get_monitor_cfg()
+    risk_filter = (params.get("risk") or "all").strip()
+    dev_filter = (params.get("device") or "all").strip()
+    q = (params.get("q") or "").strip().lower()
+    hide_noise = (params.get("hide_noise") or "1") != "0"
+    limit = min(300, max(20, int(params.get("limit") or 120)))
+
+    now_cn = datetime.datetime.now(tz=CN_TZ)
+    today_start = int(now_cn.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+
+    where = []
+    args = []
+    if hide_noise:
+        where.append("is_noise = 0")
+    if risk_filter == "high":
+        where.append("risk = 'high'")
+    elif risk_filter == "warn":
+        where.append("risk IN ('high', 'warn')")
+    elif risk_filter == "blocked":
+        where.append("action = 'block'")
+    if dev_filter and dev_filter != "all":
+        where.append("client = ?")
+        args.append(dev_filter)
+    if q:
+        where.append("(host LIKE ? OR app_name LIKE ? OR category LIKE ? OR client LIKE ?)")
+        like = f"%{q}%"
+        args.extend([like, like, like, like])
+
+    w_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    with DB_LOCK, db_conn() as conn:
+        rows = conn.execute(
+            f"SELECT id, ts, time_str, client, src_ip, node_tag, host, root_domain, app_name, category, risk, is_noise, action, hits "
+            f"FROM access_logs {w_sql} ORDER BY ts DESC, id DESC LIMIT ?",
+            args + [limit],
+        ).fetchall()
+
+        tot_today = conn.execute(
+            "SELECT COALESCE(SUM(hits),0) FROM access_logs WHERE ts >= ? AND is_noise = 0", (today_start,)
+        ).fetchone()[0]
+        high_cnt = conn.execute(
+            "SELECT COUNT(*) FROM access_logs WHERE risk = 'high'"
+        ).fetchone()[0]
+        warn_cnt = conn.execute(
+            "SELECT COUNT(*) FROM access_logs WHERE risk = 'warn' AND is_noise = 0"
+        ).fetchone()[0]
+        blk_cnt = conn.execute(
+            "SELECT COUNT(*) FROM access_logs WHERE action = 'block'"
+        ).fetchone()[0]
+        uniq_cnt = conn.execute(
+            "SELECT COUNT(DISTINCT root_domain) FROM access_logs WHERE is_noise = 0"
+        ).fetchone()[0]
+        dev_rows = conn.execute(
+            "SELECT DISTINCT client FROM access_logs ORDER BY client ASC"
+        ).fetchall()
+
+        top_rows = conn.execute(
+            """SELECT root_domain, MAX(app_name) AS app_name, MAX(category) AS category,
+                      MAX(risk) AS risk, SUM(hits) AS total_hits, MAX(time_str) AS last_seen
+               FROM access_logs
+               WHERE is_noise = 0 AND ts >= ?
+               GROUP BY root_domain
+               ORDER BY total_hits DESC LIMIT 10""",
+            (int(time.time()) - 7 * 86400,),
+        ).fetchall()
+
+        cat_rows = conn.execute(
+            """SELECT category, SUM(hits) AS total_hits
+               FROM access_logs
+               WHERE is_noise = 0 AND ts >= ?
+               GROUP BY category
+               ORDER BY total_hits DESC""",
+            (int(time.time()) - 7 * 86400,),
+        ).fetchall()
+
+    return {
+        "config": mon,
+        "summary": {
+            "today_hits": int(tot_today or 0),
+            "high_risk": int(high_cnt or 0),
+            "warn_risk": int(warn_cnt or 0),
+            "blocked": int(blk_cnt or 0),
+            "unique_sites": int(uniq_cnt or 0),
+            "devices": [r["client"] for r in dev_rows],
+        },
+        "top_sites": [dict(r) for r in top_rows],
+        "categories": [dict(r) for r in cat_rows],
+        "logs": [dict(r) for r in rows],
     }
 
 
-def apply_routing_state(block_cn, block_bt, block_private, strategy):
-    if strategy not in ("UseIPv4", "UseIPv4v6", "UseIPv6v4", "AsIs"):
-        raise RuntimeError("不支持的出站策略")
+def save_monitor_settings(payload):
+    cur = get_monitor_cfg()
+    mon = {
+        "enabled": bool(payload.get("enabled", cur.get("enabled", True))),
+        "block_adult": bool(payload.get("block_adult", cur.get("block_adult", False))),
+        "retention_days": max(1, min(90, int(payload.get("retention_days") or cur.get("retention_days", 14)))),
+    }
+    set_monitor_cfg(mon)
+    apply_routing_state(get_cn_shield_cfg())
+    return mon
+
+
+def quick_block_visited_domain(domain):
+    dom = (domain or "").strip().lower().strip("[]").rstrip(".")
+    if not dom or "." not in dom:
+        raise RuntimeError("无效的域名")
+    root = _extract_root_domain(dom)
+    shield = get_cn_shield_cfg()
+    cust_doms, _ = parse_custom_blocked(shield.get("custom_blocked", ""))
+    if root not in cust_doms and dom not in cust_doms:
+        existing = (shield.get("custom_blocked") or "").strip()
+        shield["custom_blocked"] = (existing + "\n" + root).strip() if existing else root
+        apply_routing_state(shield)
+    return root
+
+
+def clear_access_logs():
+    with AUDIT_LOCK:
+        for fp in (XRAY_ACCESS_LOG, XRAY_ERROR_LOG, SB_ACCESS_LOG):
+            if os.path.exists(fp):
+                try:
+                    with open(fp, "r+", encoding="utf-8", errors="ignore") as f:
+                        f.truncate(0)
+                    st = os.stat(fp)
+                    AUDIT_CURSORS[fp] = (st.st_ino, 0)
+                except Exception:
+                    pass
+    with DB_LOCK, db_conn() as conn:
+        conn.execute("DELETE FROM access_logs")
+
+
+def test_cn_shield_live():
+    """Spin up temporary local proxy client against live node and test CN domains, telemetry SDKs, CN DoH & Google baseline."""
     cfg = read_xray_cfg()
-    new_rules = [{"inboundTag": ["api"], "outboundTag": "api"}]
-    if block_private:
-        new_rules.append({"ip": ["geoip:private"], "outboundTag": "block"})
-    if block_bt:
-        new_rules.append({"protocol": ["bittorrent"], "outboundTag": "block"})
-    if block_cn:
-        new_rules.append({"domain": ["geosite:cn"], "outboundTag": "block"})
-        new_rules.append({"ip": ["geoip:cn"], "outboundTag": "block"})
-    cfg.setdefault("routing", {})["rules"] = new_rules
-    cfg.setdefault("dns", {})["queryStrategy"] = "UseIPv4" if strategy == "UseIPv4" else "UseIP"
-    for ob in cfg.get("outbounds", []):
-        if ob.get("tag") == "direct":
-            ob.setdefault("streamSettings", {}).setdefault("sockopt", {})["domainStrategy"] = strategy
-    _apply_socks5_to_xray_cfg(cfg, get_socks5_cfg())
-    save_xray_cfg(cfg)
+    meta_map = get_meta_map()
+    ib = next((x for x in cfg.get("inbounds", []) if x.get("streamSettings", {}).get("security") == "reality"), None)
+    if not ib:
+        raise RuntimeError("当前没有运行中的 Reality 节点可用于实测")
+
+    tag = ib["tag"]
+    rs = ib["streamSettings"]["realitySettings"]
+    sni = rs["serverNames"][0]
+    pub = meta_map.get(tag, {}).get("public_key") or read_node_info().get("REALITY_PUB", "")
+    listen = ib["listen"]
+    local_addr = "127.0.0.1" if listen in ("0.0.0.0", "::", "") else listen
+    user0 = ib["settings"]["clients"][0]
+    enc = meta_map.get(tag, {}).get("pq_enc") or "none"
+    verify = meta_map.get(tag, {}).get("pq_verify") or ""
+
+    reality_cli = {
+        "serverName": sni,
+        "fingerprint": "chrome",
+        "publicKey": pub,
+        "shortId": rs["shortIds"][0],
+    }
+    if verify:
+        reality_cli["mldsa65Verify"] = verify
+
+    tmp_cfg = "/tmp/quackui_shield_test.json"
+    client_cfg = {
+        "log": {"loglevel": "warning"},
+        "inbounds": [{"listen": "127.0.0.1", "port": 10897, "protocol": "socks"}],
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {"vnext": [{
+                "address": local_addr,
+                "port": ib["port"],
+                "users": [{"id": user0["id"], "encryption": enc, "flow": user0.get("flow", "")}],
+            }]},
+            "streamSettings": {
+                "network": ib.get("streamSettings", {}).get("network", "raw"),
+                "security": "reality",
+                "realitySettings": reality_cli,
+            },
+        }],
+    }
+    net = ib.get("streamSettings", {}).get("network", "raw")
+    if net == "xhttp":
+        client_cfg["outbounds"][0]["streamSettings"]["xhttpSettings"] = ib["streamSettings"].get("xhttpSettings", {})
+
+    with open(tmp_cfg, "w", encoding="utf-8") as f:
+        json.dump(client_cfg, f)
+
+    targets = [
+        ("cn_portal", "大陆门户与 .cn 域名 (www.baidu.com)", "https://www.baidu.com/", True),
+        ("telemetry_umeng", "友盟/阿里遥测上报 (www.umeng.com)", "https://www.umeng.com/", True),
+        ("telemetry_bugly", "腾讯 Bugly 崩溃上报 (bugly.qq.com)", "https://bugly.qq.com/", True),
+        ("cn_doh", "国内加密 DoH 防绕过 (dns.alidns.com)", "https://dns.alidns.com/dns-query", True),
+        ("global_ok", "海外正常流量对照 (Google 204)", "https://www.google.com/generate_204", False),
+    ]
+
+    items = []
+    p = subprocess.Popen(["xray", "run", "-c", tmp_cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.2)
+        for tid, label, url, expect_block in targets:
+            code, out, _ = run_cmd([
+                "curl", "-s", "--max-time", "4", "-x", "socks5h://127.0.0.1:10897",
+                "-o", "/dev/null", "-w", "%{http_code}", url,
+            ], timeout=6)
+            http_code = (out or "").strip() or "000"
+            if expect_block:
+                passed = http_code == "000"
+                detail = "已彻底阻断 (000)" if passed else f"未阻断 (HTTP {http_code})"
+            else:
+                passed = code == 0 and http_code in ("204", "200")
+                detail = f"正常放行 (HTTP {http_code})" if passed else f"连接异常 (HTTP {http_code})"
+            items.append({"id": tid, "label": label, "passed": passed, "detail": detail})
+    finally:
+        p.terminate()
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            p.kill()
+        if os.path.exists(tmp_cfg):
+            os.remove(tmp_cfg)
+
+    # Check Disguise Priority Guard
+    guard_ok = False
+    try:
+        validate_disguise_domain("www.gov.cn")
+    except RuntimeError:
+        guard_ok = True
+    items.insert(0, {
+        "id": "disguise_guard",
+        "label": "伪装层优先级防冲突保护 (禁止 .cn/大陆伪装)",
+        "passed": guard_ok,
+        "detail": "优先级拦截生效" if guard_ok else "未开启伪装防冲突保护",
+    })
+
+    passed_cnt = sum(1 for x in items if x["passed"])
+    return {
+        "ok": passed_cnt == len(items),
+        "passed": passed_cnt,
+        "total": len(items),
+        "tag": tag,
+        "items": items,
+    }
 
 
 def add_node(payload):
@@ -1236,7 +2514,7 @@ def add_node(payload):
     elif protocol in ("xhttp", "ws"):
         protocol, transport, security = "vless", protocol, "none"
 
-    if protocol in ("anytls", "hysteria2", "tuic"):
+    if protocol in ("anytls", "hysteria2", "tuic", "shadowtls"):
         if not os.path.exists("/usr/local/bin/sing-box"):
             raise RuntimeError("请先在「内核与设置」中点击一键安装 sing-box 内核")
         sb_cfg = read_singbox_cfg()
@@ -1258,35 +2536,67 @@ def add_node(payload):
         sni = (payload.get("sni") or "www.bing.com").strip().lower()
         if not re.match(r"^[a-z0-9.-]{3,100}$", sni) or "." not in sni:
             raise RuntimeError("SNI 域名格式不正确")
-        crt, key = ensure_self_signed_cert(tag, sni)
+        validate_disguise_domain(sni)
         pw = secrets.token_urlsafe(16)
         hop_range = (payload.get("hop_range") or "").strip()
         if hop_range and not re.match(r"^\d+-\d+$", hop_range):
             raise RuntimeError("端口跳跃范围格式应为 起始端口-结束端口，例如 20000-30000")
 
-        if protocol == "anytls":
-            ib = {
-                "type": "anytls", "tag": tag, "listen": listen, "listen_port": port,
-                "users": [{"name": "quack", "password": pw}],
-                "tls": {"enabled": True, "server_name": sni, "certificate_path": crt, "key_path": key},
+        stls_method = ""
+        stls_ss_pw = ""
+        if protocol == "shadowtls":
+            inner_tag = f"ss-inner-{tag}"
+            inner_port = 19000 + (secrets.randbelow(8000))
+            used_ports = {ib.get("listen_port") for ib in sb_cfg.get("inbounds", [])}
+            while inner_port in used_ports:
+                inner_port += 1
+            stls_method = "2022-blake3-aes-128-gcm"
+            stls_ss_pw = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+            inner_ib = {
+                "type": "shadowsocks", "tag": inner_tag, "listen": "127.0.0.1", "listen_port": inner_port,
+                "method": stls_method, "password": stls_ss_pw,
             }
-        elif protocol == "hysteria2":
             ib = {
-                "type": "hysteria2", "tag": tag, "listen": listen, "listen_port": port,
-                "users": [{"name": "quack", "password": pw}],
-                "tls": {"enabled": True, "server_name": sni, "certificate_path": crt, "key_path": key},
+                "type": "shadowtls", "tag": tag, "listen": listen, "listen_port": port,
+                "version": 3, "users": [{"name": "quack", "password": pw}],
+                "handshake": {"server": sni, "server_port": 443},
+                "strict_mode": True, "detour": inner_tag,
             }
-        else:  # tuic
-            _, uuid, _ = run_cmd(["xray", "uuid"])
-            uuid = uuid or str(secrets.token_hex(16))
-            ib = {
-                "type": "tuic", "tag": tag, "listen": listen, "listen_port": port,
-                "users": [{"name": "quack", "uuid": uuid, "password": pw}],
-                "congestion_control": "bbr",
-                "tls": {"enabled": True, "server_name": sni, "alpn": ["h3"], "certificate_path": crt, "key_path": key},
-            }
+            sb_cfg["inbounds"].append(inner_ib)
+        else:
+            crt, key = ensure_self_signed_cert(tag, sni)
+            if protocol == "anytls":
+                ib = {
+                    "type": "anytls", "tag": tag, "listen": listen, "listen_port": port,
+                    "users": [{"name": "quack", "password": pw}],
+                    "padding_scheme": [
+                        "stop=8", "0=30-30", "1=100-400",
+                        "2=400-500,c,500-1000,c,500-1000,c,500-1000,c,500-1000",
+                        "3=9-9,500-1000", "4=500-1000", "5=500-1000", "6=500-1000", "7=500-1000"
+                    ],
+                    "tls": {"enabled": True, "server_name": sni, "certificate_path": crt, "key_path": key},
+                }
+            elif protocol == "hysteria2":
+                ib = {
+                    "type": "hysteria2", "tag": tag, "listen": listen, "listen_port": port,
+                    "users": [{"name": "quack", "password": pw}],
+                    "masquerade": f"https://{sni}",
+                    "tls": {"enabled": True, "server_name": sni, "certificate_path": crt, "key_path": key},
+                }
+                if payload.get("hy2_obfs"):
+                    ib["obfs"] = {"type": "salamander", "password": secrets.token_urlsafe(12)}
+            else:  # tuic
+                _, uuid, _ = run_cmd(["xray", "uuid"])
+                uuid = uuid or str(secrets.token_hex(16))
+                ib = {
+                    "type": "tuic", "tag": tag, "listen": listen, "listen_port": port,
+                    "users": [{"name": "quack", "uuid": uuid, "password": pw}],
+                    "congestion_control": "bbr",
+                    "tls": {"enabled": True, "server_name": sni, "alpn": ["h3"], "certificate_path": crt, "key_path": key},
+                }
+
         sb_cfg["inbounds"].append(ib)
-        _apply_socks5_to_singbox_cfg(sb_cfg, get_socks5_cfg())
+        _rebuild_singbox_routing(sb_cfg, get_cn_shield_cfg(), get_socks5_cfg())
         save_singbox_cfg(sb_cfg)
         set_meta(
             tag,
@@ -1296,6 +2606,8 @@ def add_node(payload):
             disabled_json="",
             engine="sing-box",
             hop_range=hop_range if protocol == "hysteria2" else "",
+            pq_enc=stls_method,
+            pq_verify=stls_ss_pw,
         )
         sync_nftables()
         return tag
@@ -1317,7 +2629,11 @@ def add_node(payload):
     while tag in existing_tags:
         tag = f"{protocol[:2]}-{secrets.token_hex(3)}"
 
-    if listen_type == "ipv6":
+    custom_listen = (payload.get("listen_addr") or "").strip()
+    if custom_listen:
+        ipaddress.ip_address(custom_listen)
+        listen = custom_listen
+    elif listen_type == "ipv6":
         _, _, _, v6_addr = detect_default_v6_iface_and_prefix()
         listen = v6_addr
     elif listen_type == "ipv4":
@@ -1332,6 +2648,9 @@ def add_node(payload):
             raise RuntimeError(f"端口 {port} 已被节点 {ib.get('tag')} 占用，请更换端口")
 
     pub = ""
+    pq_client_enc = ""
+    pq_verify = ""
+    pq_enc_mode = (payload.get("pq_enc") or "none").strip().lower()
     if protocol in ("vless", "vmess"):
         code, uuid, err = run_cmd(["xray", "uuid"])
         if code != 0 or not uuid:
@@ -1340,7 +2659,10 @@ def add_node(payload):
             client = {"id": uuid}
             if transport == "raw" and security == "reality":
                 client["flow"] = "xtls-rprx-vision"
-            settings = {"clients": [client], "decryption": "none"}
+            dec_val = "none"
+            if pq_enc_mode in ("mlkem768", "x25519"):
+                dec_val, pq_client_enc = generate_vlessenc(pq_enc_mode)
+            settings = {"clients": [client], "decryption": dec_val}
         else:
             settings = {"clients": [{"id": uuid}]}
     elif protocol == "trojan":
@@ -1369,7 +2691,10 @@ def add_node(payload):
         stream["wsSettings"] = {"path": p if p.startswith("/") else "/" + p}
     elif transport == "xhttp":
         p = (payload.get("path") or f"/{secrets.token_hex(6)}").strip()
-        stream["xhttpSettings"] = {"path": p if p.startswith("/") else "/" + p, "mode": "auto", "xPaddingBytes": "100-1000"}
+        xmode = (payload.get("xhttp_mode") or "auto").strip().lower()
+        if xmode not in ("auto", "packet-up", "stream-up", "stream-one"):
+            xmode = "auto"
+        stream["xhttpSettings"] = {"path": p if p.startswith("/") else "/" + p, "mode": xmode, "xPaddingBytes": "100-1000"}
     elif transport == "grpc":
         svc = (payload.get("path") or f"svc-{secrets.token_hex(4)}").strip().lstrip("/")
         stream["grpcSettings"] = {"serviceName": svc}
@@ -1378,6 +2703,7 @@ def add_node(payload):
         sni = (payload.get("sni") or "www.berkeley.edu").strip().lower()
         if not re.match(r"^[a-z0-9.-]{3,100}$", sni) or "." not in sni:
             raise RuntimeError("SNI 域名格式不正确")
+        validate_disguise_domain(sni)
         priv, pub = generate_x25519()
         sid = secrets.token_hex(8)
         stream["security"] = "reality"
@@ -1388,9 +2714,15 @@ def add_node(payload):
             "serverNames": [sni],
             "privateKey": priv,
             "shortIds": [sid],
+            "maxTimeDiff": 180000,
         }
+        if payload.get("pq_mldsa65"):
+            mld_seed, pq_verify = generate_mldsa65()
+            stream["realitySettings"]["mldsa65Seed"] = mld_seed
     elif security == "tls":
         sni = (payload.get("sni") or "").strip().lower()
+        if sni:
+            validate_disguise_domain(sni)
         cert_file = (payload.get("cert_file") or "/etc/nginx/cert/fullchain.pem").strip()
         key_file = (payload.get("key_file") or "/etc/nginx/cert/key.pem").strip()
         if not (os.path.exists(cert_file) and os.path.exists(key_file)):
@@ -1403,6 +2735,12 @@ def add_node(payload):
     else:
         stream["security"] = "none"
 
+    spider_x = ""
+    if security == "reality":
+        spider_x = (payload.get("spider_x") or f"/assets/{secrets.token_hex(2)}/").strip()
+        if not spider_x.startswith("/"):
+            spider_x = "/" + spider_x
+
     ib = {
         "tag": tag,
         "listen": listen,
@@ -1414,9 +2752,10 @@ def add_node(payload):
     }
 
     cfg["inbounds"].append(ib)
+    _rebuild_xray_routing(cfg, get_cn_shield_cfg(), get_socks5_cfg())
     save_xray_cfg(cfg)
     default_remark = f"QuackUI-{protocol.upper()}-{security if security != 'none' else transport}-{port}"
-    set_meta(tag, remark=remark or default_remark, public_key=pub, enabled=1, disabled_json="", engine="xray")
+    set_meta(tag, remark=remark or default_remark, public_key=pub, enabled=1, disabled_json="", engine="xray", pq_enc=pq_client_enc, pq_verify=pq_verify, spider_x=spider_x)
     sync_nftables()
     return tag
 
@@ -1430,13 +2769,23 @@ def toggle_node(tag):
         idx = next((i for i, ib in enumerate(inbounds) if ib.get("tag") == tag), None)
         if idx is not None:
             ib = inbounds.pop(idx)
+            paired = [x for x in inbounds if x.get("tag") == f"ss-inner-{tag}"]
+            if paired:
+                inbounds.remove(paired[0])
             save_singbox_cfg(sb_cfg)
-            set_meta(tag, enabled=0, disabled_json=json.dumps(ib, ensure_ascii=False))
+            bundle = {"main": ib, "inner": paired[0] if paired else None}
+            set_meta(tag, enabled=0, disabled_json=json.dumps(bundle, ensure_ascii=False))
             sync_nftables()
             return False
         if not meta.get("disabled_json"):
             raise RuntimeError("找不到该节点配置")
-        inbounds.append(json.loads(meta["disabled_json"]))
+        loaded = json.loads(meta["disabled_json"])
+        if isinstance(loaded, dict) and "main" in loaded:
+            if loaded.get("inner"):
+                inbounds.append(loaded["inner"])
+            inbounds.append(loaded["main"])
+        else:
+            inbounds.append(loaded)
         save_singbox_cfg(sb_cfg)
         set_meta(tag, enabled=1, disabled_json="")
         sync_nftables()
@@ -1469,7 +2818,7 @@ def delete_node(tag):
     meta = get_meta_map().get(tag, {})
     if meta.get("engine") == "sing-box":
         sb_cfg = read_singbox_cfg()
-        sb_cfg["inbounds"] = [ib for ib in sb_cfg.get("inbounds", []) if ib.get("tag") != tag]
+        sb_cfg["inbounds"] = [ib for ib in sb_cfg.get("inbounds", []) if ib.get("tag") not in (tag, f"ss-inner-{tag}")]
         save_singbox_cfg(sb_cfg)
         for ext in (".crt", ".key"):
             p = os.path.join(CERT_DIR, f"{tag}{ext}")
@@ -1540,6 +2889,7 @@ def update_sni_for_node(tag, new_sni):
     new_sni = new_sni.strip().lower()
     if not re.match(r"^[a-z0-9.-]{3,100}$", new_sni) or "." not in new_sni:
         raise RuntimeError("SNI 域名格式不正确")
+    validate_disguise_domain(new_sni)
     code, out, _ = run_cmd(
         ["curl", "-sS", "--max-time", "5", "--tlsv1.3", "--http2", "-o", "/dev/null", "-w", "%{http_code}", f"https://{new_sni}/"],
         timeout=7,
@@ -1716,6 +3066,29 @@ def build_subscription_bundle():
     b64 = base64.b64encode("\n".join(uris).encode("utf-8")).decode("ascii")
     clash_proxies = "\n".join(n["clash_yaml"] for n in nodes if n.get("clash_yaml"))
     clash_names = "\n".join(f"      - {n['remark']}" for n in nodes if n.get("clash_yaml"))
+    shield = get_cn_shield_cfg()
+    clash_rules = ["rules:"]
+    if shield.get("block_telemetry", True):
+        for td in ("umeng.com", "umengcloud.com", "bugly.qq.com", "beacon.qq.com", "trace.qq.com",
+                   "tpns.tencent.com", "sensorsdata.cn", "shuzilm.cn", "jpush.cn", "jiguang.cn",
+                   "getui.com", "igexin.com", "talkingdata.com", "growingio.com", "mistat.xiaomi.com",
+                   "hm.baidu.com", "mmstat.com"):
+            clash_rules.append(f"  - DOMAIN-SUFFIX,{td},REJECT")
+        clash_rules.append("  - DOMAIN-KEYWORD,httpdns.,REJECT")
+    if shield.get("block_cn_doh", True):
+        for dd in ("dns.alidns.com", "doh.pub", "dot.pub", "doh.360.cn"):
+            clash_rules.append(f"  - DOMAIN-SUFFIX,{dd},REJECT")
+    cust_doms, cust_ips = parse_custom_blocked(shield.get("custom_blocked", ""))
+    for cd in cust_doms:
+        clash_rules.append(f"  - DOMAIN-SUFFIX,{cd},REJECT")
+    for ci in cust_ips:
+        rule_k = "IP-CIDR6" if ":" in ci else "IP-CIDR"
+        clash_rules.append(f"  - {rule_k},{ci},REJECT,no-resolve")
+    clash_rules += [
+        "  - GEOSITE,cn,DIRECT",
+        "  - GEOIP,CN,DIRECT,no-resolve",
+        "  - MATCH,QuackUI-Auto",
+    ]
     clash_full = (
         "proxies:\n" + clash_proxies + "\n\n"
         "proxy-groups:\n"
@@ -1723,7 +3096,8 @@ def build_subscription_bundle():
         "    type: url-test\n"
         "    url: https://www.gstatic.com/generate_204\n"
         "    interval: 300\n"
-        "    proxies:\n" + clash_names + "\n"
+        "    proxies:\n" + clash_names + "\n\n"
+        + "\n".join(clash_rules) + "\n"
     )
     return {"count": len(uris), "raw_uris": "\n".join(uris), "base64": b64, "clash_yaml": clash_full}
 
@@ -1739,9 +3113,25 @@ def save_raw_config(engine, text):
         parsed = json.loads(text)
     except Exception as e:
         raise RuntimeError(f"JSON 语法错误: {e}")
+    shield = get_cn_shield_cfg()
     if engine == "singbox":
+        for ib in parsed.get("inbounds", []):
+            for cand in (
+                ib.get("handshake", {}).get("server", ""),
+                ib.get("masquerade", ""),
+                ib.get("tls", {}).get("server_name", ""),
+            ):
+                if cand:
+                    validate_disguise_domain(cand, shield)
         save_singbox_cfg(parsed)
     else:
+        for ib in parsed.get("inbounds", []):
+            ss = ib.get("streamSettings", {})
+            rs = ss.get("realitySettings", {})
+            cands = list(rs.get("serverNames", [])) + [rs.get("target", ""), ss.get("tlsSettings", {}).get("serverName", "")]
+            for cand in cands:
+                if cand:
+                    validate_disguise_domain(cand, shield)
         save_xray_cfg(parsed)
     sync_nftables()
 
@@ -1976,12 +3366,19 @@ def fetch_xray_releases(force=False):
 
 
 def switch_xray_version(target_ver):
-    """Upgrade or downgrade Xray-core safely with automatic rollback on failure."""
+    """Upgrade or downgrade Xray-core safely with direct GitHub release zip and auto-rollback."""
+    import platform
+    import zipfile
     target_ver = (target_ver or "").strip()
     if target_ver != "latest":
         target_ver = target_ver.lstrip("v")
         if not re.match(r"^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$", target_ver):
             raise RuntimeError("版本号格式不正确")
+
+    m = platform.machine()
+    arch = "64" if m == "x86_64" else ("arm64-v8a" if m in ("aarch64", "arm64") else "")
+    if not arch:
+        raise RuntimeError(f"不支持的架构: {m}")
 
     xray_bin = "/usr/local/bin/xray"
     bak_bin = "/usr/local/bin/xray.bak"
@@ -1989,22 +3386,36 @@ def switch_xray_version(target_ver):
     if os.path.exists(xray_bin):
         shutil.copy2(xray_bin, bak_bin)
 
-    install_cmd = (
-        'bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install'
+    url = (
+        f"https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-{arch}.zip"
         if target_ver == "latest"
-        else f'bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install --version {target_ver}'
+        else f"https://github.com/XTLS/Xray-core/releases/download/v{target_ver}/Xray-linux-{arch}.zip"
     )
-    code, _, err = run_cmd(["bash", "-c", install_cmd], timeout=120)
-    if code != 0:
+    tmp_zip = "/tmp/xray_switch.zip"
+    tmp_bin = "/tmp/xray_new_bin"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"QuackUI/{VERSION}"})
+        with urllib.request.urlopen(req, timeout=90) as resp, open(tmp_zip, "wb") as f:
+            shutil.copyfileobj(resp, f)
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            with zf.open("xray") as src, open(tmp_bin, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+        os.chmod(tmp_bin, 0o755)
+        shutil.move(tmp_bin, xray_bin)
+    except Exception as e:
         if os.path.exists(bak_bin):
             shutil.copy2(bak_bin, xray_bin)
             run_cmd(["systemctl", "restart", "xray"])
-        raise RuntimeError(f"安装 Xray 失败，已保留原版本 {old_ver}: {err[-200:]}")
+        raise RuntimeError(f"下载或解压 Xray 失败，已保留原版本 {old_ver}: {str(e)[:180]}")
+    finally:
+        for p in (tmp_zip, tmp_bin):
+            if os.path.exists(p):
+                os.remove(p)
 
-    # Validate existing config and restart; auto-rollback if incompatible
-    tc, _, terr = run_cmd(["xray", "run", "-test", "-c", XRAY_CFG], timeout=10)
+    tc, tout, terr = run_cmd(["xray", "run", "-test", "-c", XRAY_CFG], timeout=10)
     rc = 1
     if tc == 0:
+        run_cmd(["systemctl", "reset-failed", "xray"], timeout=5)
         rc, _, _ = run_cmd(["systemctl", "restart", "xray"], timeout=15)
         time.sleep(1)
         _, st, _ = run_cmd(["systemctl", "is-active", "xray"], timeout=5)
@@ -2015,17 +3426,44 @@ def switch_xray_version(target_ver):
         if os.path.exists(bak_bin):
             shutil.copy2(bak_bin, xray_bin)
             run_cmd(["systemctl", "restart", "xray"], timeout=15)
-        raise RuntimeError(f"目标版本与当前配置不兼容，已自动回滚到 {old_ver}: {terr[-180:]}")
+        raise RuntimeError(f"目标版本与当前配置不兼容，已自动回滚到 {old_ver}: {(terr or tout)[-180:]}")
 
     return {"old_version": old_ver, "new_version": get_xray_version()}
 
 
 def update_geodata():
-    cmd = 'bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install-geodata'
-    code, _, err = run_cmd(["bash", "-c", cmd], timeout=90)
+    """Download latest GeoIP / GeoSite dat files directly from Loyalsoldier/v2ray-rules-dat."""
+    share_dir = "/usr/local/share/xray"
+    os.makedirs(share_dir, exist_ok=True)
+    files = {
+        "geoip.dat": "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
+        "geosite.dat": "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
+    }
+    for name, url in files.items():
+        tmp = os.path.join(share_dir, f".{name}.tmp")
+        dst = os.path.join(share_dir, name)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": f"QuackUI/{VERSION}"})
+            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as f:
+                shutil.copyfileobj(resp, f)
+            if os.path.getsize(tmp) < 500_000:
+                raise RuntimeError(f"{name} 文件体积异常")
+            shutil.move(tmp, dst)
+            os.chmod(dst, 0o644)
+        except Exception as e:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise RuntimeError(f"更新 {name} 失败: {str(e)[:160]}")
+
+    run_cmd(["chown", "-R", "xray:xray", share_dir], timeout=5)
+    run_cmd(["systemctl", "reset-failed", "xray"], timeout=5)
+    code, out, err = run_cmd(["systemctl", "restart", "xray"], timeout=15)
     if code != 0:
-        raise RuntimeError(f"更新 GeoData 失败: {err[-180:]}")
-    run_cmd(["systemctl", "restart", "xray"], timeout=15)
+        raise RuntimeError(f"重启 Xray 失败: {(err or out)[-160:]}")
+    ensure_singbox_cn_rulesets(force=True)
+    if os.path.exists(SB_CFG) and read_singbox_cfg().get("inbounds"):
+        run_cmd(["systemctl", "reset-failed", "quackui-singbox"], timeout=5)
+        run_cmd(["systemctl", "restart", "quackui-singbox"], timeout=10)
 
 
 def stream_self_check(tag, emit):
@@ -2076,6 +3514,13 @@ def stream_self_check(tag, emit):
 
     # Start temporary local Xray Reality client for steps 2, 3, 4
     tmp_cfg = "/tmp/quackui_selfcheck_sse.json"
+    user0 = ib["settings"]["clients"][0]
+    pq_enc = meta_map.get(tag, {}).get("pq_enc") or "none"
+    pq_ver = meta_map.get(tag, {}).get("pq_verify") or ""
+    r_cli = {"serverName": sni, "fingerprint": "chrome", "publicKey": pub, "shortId": rs["shortIds"][0]}
+    if pq_ver:
+        r_cli["mldsa65Verify"] = pq_ver
+    net_mode = ib.get("streamSettings", {}).get("network", "raw")
     client_cfg = {
         "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": 10898, "protocol": "socks"}],
@@ -2083,14 +3528,16 @@ def stream_self_check(tag, emit):
             "protocol": "vless",
             "settings": {"vnext": [{
                 "address": local_addr, "port": port,
-                "users": [{"id": ib["settings"]["clients"][0]["id"], "encryption": "none", "flow": "xtls-rprx-vision"}]
+                "users": [{"id": user0["id"], "encryption": pq_enc, "flow": user0.get("flow", "")}]
             }]},
             "streamSettings": {
-                "network": "raw", "security": "reality",
-                "realitySettings": {"serverName": sni, "fingerprint": "chrome", "publicKey": pub, "shortId": rs["shortIds"][0]}
+                "network": net_mode, "security": "reality",
+                "realitySettings": r_cli,
             }
         }]
     }
+    if net_mode == "xhttp":
+        client_cfg["outbounds"][0]["streamSettings"]["xhttpSettings"] = ib["streamSettings"].get("xhttpSettings", {})
     with open(tmp_cfg, "w", encoding="utf-8") as f:
         json.dump(client_cfg, f)
     p = subprocess.Popen(["xray", "run", "-c", tmp_cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2124,17 +3571,21 @@ def stream_self_check(tag, emit):
             "log": f"[3/5] 实际出口 IP -> {out_ip} ({'IPv4' if out_is_v4 else 'Non-IPv4'})"
         })
 
-        # Step 4: CN block rule check
-        emit("step", {"id": "cn_block", "state": "running", "log": "[4/5] 正在试连 www.baidu.com 校验服务端国内拦截规则..."})
+        # Step 4: CN & telemetry block rule check
+        emit("step", {"id": "cn_block", "state": "running", "log": "[4/5] 正在试连 www.baidu.com 与 bugly.qq.com 校验最高优先级大陆与防上报拦截盾..."})
         _, cn_out, _ = run_cmd([
             "curl", "-s", "--max-time", "4", "-x", "socks5h://127.0.0.1:10898",
             "-o", "/dev/null", "-w", "%{http_code}", "https://www.baidu.com/"
         ], timeout=6)
-        cn_blocked = cn_out.strip() in ("", "000")
+        _, tel_out, _ = run_cmd([
+            "curl", "-s", "--max-time", "4", "-x", "socks5h://127.0.0.1:10898",
+            "-o", "/dev/null", "-w", "%{http_code}", "https://bugly.qq.com/"
+        ], timeout=6)
+        cn_blocked = cn_out.strip() in ("", "000") and tel_out.strip() in ("", "000")
         emit("step", {
             "id": "cn_block", "state": "ok" if cn_blocked else "warn",
-            "detail": "拦截生效 (000)" if cn_blocked else f"未拦截 (HTTP {cn_out.strip()})",
-            "log": f"[4/5] 国内分流拦截校验 -> {'已拦截 (安全)' if cn_blocked else '未拦截 (建议开启)'}"
+            "detail": "大陆与遥测均已阻断 (000)" if cn_blocked else f"存在放行 (CN:{cn_out.strip() or '000'} / 遥测:{tel_out.strip() or '000'})",
+            "log": f"[4/5] 大陆域名与防上报校验 -> {'全部阻断 (安全)' if cn_blocked else '部分未拦截 (建议开启护盾)'}"
         })
     finally:
         p.terminate()
@@ -2173,6 +3624,8 @@ def build_backup_tar_gz():
                 tar.add(p, arcname=arc)
         if os.path.isdir(CERT_DIR):
             tar.add(CERT_DIR, arcname="certs")
+        if os.path.isdir(RULES_DIR):
+            tar.add(RULES_DIR, arcname="rules")
     return buf.getvalue()
 
 
@@ -2319,13 +3772,21 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/status":
             cfg = read_xray_cfg()
             traffic = get_traffic_summary()
+            mon_cfg = get_monitor_cfg()
+            with DB_LOCK, db_conn() as conn:
+                hi_cnt = conn.execute("SELECT COUNT(*) FROM access_logs WHERE risk='high'").fetchone()[0]
             self._send_json({
                 "sys": get_system_stats(),
                 "traffic": traffic,
                 "nodes": list_all_nodes(cfg, traffic["by_tag"]),
                 "routing": get_routing_state(cfg),
                 "socks5": get_socks5_cfg(),
+                "monitor": {"enabled": mon_cfg.get("enabled", True), "block_adult": mon_cfg.get("block_adult", False), "high_risk": int(hi_cnt or 0)},
             })
+        elif path == "/api/monitor":
+            from urllib.parse import parse_qs, urlparse
+            qs = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items() if v}
+            self._send_json({"ok": True, "data": query_access_monitor(qs)})
         elif path == "/api/logs":
             _, xray_log, _ = run_cmd(["journalctl", "-u", "xray", "-n", "40", "--no-pager"], timeout=5)
             _, sb_log, _ = run_cmd(["journalctl", "-u", "quackui-singbox", "-n", "40", "--no-pager"], timeout=5)
@@ -2457,13 +3918,24 @@ class Handler(BaseHTTPRequestHandler):
                 u, s = rotate_cred_for_node(data.get("tag", "reality-in"))
                 self._send_json({"ok": True, "msg": f"已重置密钥 (UUID: {u[:8]}... / SID: {s})"})
             elif path == "/api/routing":
-                apply_routing_state(
-                    bool(data.get("block_cn", True)),
-                    bool(data.get("block_bt", True)),
-                    bool(data.get("block_private", True)),
-                    data.get("outbound_strategy", "UseIPv4"),
-                )
-                self._send_json({"ok": True, "msg": "路由与出站策略已保存并生效"})
+                sh = apply_routing_state(data)
+                self._send_json({"ok": True, "data": sh, "msg": "最高优先级大陆域名与防上报拦截策略已同步至双内核"})
+            elif path == "/api/routing/test-shield":
+                res = test_cn_shield_live()
+                msg = f"防上报护盾实测通过 ({res['passed']}/{res['total']} 项全部达标)" if res["ok"] else f"检测完成 ({res['passed']}/{res['total']} 项通过，请检查未启用项)"
+                self._send_json({"ok": True, "data": res, "msg": msg})
+            elif path == "/api/monitor/config":
+                mon = save_monitor_settings(data)
+                st_txt = "已开启流量内容访问监测" if mon["enabled"] else "已关闭访问监测并恢复无痕模式"
+                if mon["block_adult"]:
+                    st_txt += " · 已启用成人/不良网站自动拦截"
+                self._send_json({"ok": True, "data": mon, "msg": st_txt})
+            elif path == "/api/monitor/block-domain":
+                root = quick_block_visited_domain(data.get("domain", ""))
+                self._send_json({"ok": True, "domain": root, "msg": f"已将 {root} 加入最高优先级屏蔽黑名单并立即阻断"})
+            elif path == "/api/monitor/clear":
+                clear_access_logs()
+                self._send_json({"ok": True, "msg": "历史访问监测日志已清空"})
             elif path == "/api/socks5/test":
                 res = test_socks5_connectivity(
                     data.get("host", ""),
@@ -2521,8 +3993,11 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     init_db()
+    ensure_shield_synced_on_boot()
     t = threading.Thread(target=traffic_worker, daemon=True)
     t.start()
+    t_aud = threading.Thread(target=audit_worker, daemon=True)
+    t_aud.start()
     cfg = load_cfg()
     host = cfg.get("host", "127.0.0.1")
     port = int(cfg.get("port", 8088))

@@ -3,6 +3,7 @@ singbox.json
 certs/
 quackui.db
 quackui.db-*
+rules/
 __pycache__/
 *.pyc
 *.tmp
