@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>QuackUI · Infrastructure Console</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect width='36' height='36' rx='8' fill='%230284c7'/%3E%3Cpath d='M10 18a8 8 0 1 1 13.7 5.6L26 26' stroke='%23fff' stroke-width='2.6' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='18' cy='18' r='3.2' fill='%23fff'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' rx='26' fill='%230284c7'/%3E%3Crect x='1' y='1' width='118' height='118' rx='25' fill='none' stroke='%2338bdf8' stroke-opacity='0.45' stroke-width='2'/%3E%3Ccircle cx='58' cy='58' r='26' fill='none' stroke='%23ffffff' stroke-width='7.5'/%3E%3Ccircle cx='58' cy='58' r='9.5' fill='%23ffffff'/%3E%3Cline x1='77' y1='77' x2='90' y2='90' stroke='%23ffffff' stroke-width='7.5' stroke-linecap='round'/%3E%3C/svg%3E">
 <style>
   :root, [data-theme="dark"] {
     --primary: #38bdf8;
@@ -95,14 +95,12 @@
   .brand-mark {
     width: 28px;
     height: 28px;
-    border-radius: 7px;
-    background: var(--primary-strong);
-    color: #ffffff;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
   }
-  .brand-mark svg { width: 16px; height: 16px; }
+  .brand-mark svg { width: 28px; height: 28px; display: block; }
   .brand-tag {
     font-family: var(--font-mono);
     font-size: 11px;
@@ -313,7 +311,7 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <svg viewBox="0 0 120 120" xmlns="http://www.w3.org/2000/svg"><rect width="120" height="120" rx="26" fill="#0284c7"/><rect x="1.5" y="1.5" width="117" height="117" rx="24.5" fill="none" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="3"/><circle cx="58" cy="58" r="26" fill="none" stroke="#ffffff" stroke-width="7.5"/><circle cx="58" cy="58" r="9.5" fill="#ffffff"/><line x1="77" y1="77" x2="90" y2="90" stroke="#ffffff" stroke-width="7.5" stroke-linecap="round"/></svg>
       </span>
       <span>QuackUI</span>
       <span class="brand-tag">INFRA CONSOLE</span>
